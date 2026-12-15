@@ -1,0 +1,143 @@
+SPDX-License-Identifier: BSD-2-Clause
+Copyright (c) 2026 The Blueberry Pie OS Authors
+
+Weston on PIE
+
+Desktop
+
+pie-weston and the pie-session boot job use /etc/xdg/weston/weston.ini.
+The default is desktop-shell.so with a top panel and a solid background.
+Use a keyboard and mouse on a Pi or a gamepad on a handheld.
+
+| Gamepad                    | Desktop action                         |
+|----------------------------|----------------------------------------|
+| Left stick or d-pad        | Move the pointer. Hold to accelerate.  |
+| A / south                  | Left click. Hold and move to drag.     |
+| B / east                   | Right click. Hold to drag.             |
+| Left or right shoulder     | Scroll up or down. Hold to repeat.     |
+| MODE for less than 1 s     | Open the window switcher on release.   |
+| MODE held for 1 s          | Force quit the front app. Super+K.     |
+| SELECT and START together  | Open on release on pads lacking MODE.  |
+
+| In the switcher            | Action                                 |
+|----------------------------|----------------------------------------|
+| D-pad or left stick        | Right or down chooses the next window. |
+|                            | Left or up chooses the previous one.   |
+| MODE for less than 1 s     | Choose the next window.                |
+| A / south                  | Open the selected window.              |
+| B / east                   | Cancel and restore the original focus. |
+
+Hold the stick past halfway to repeat every 250 ms.
+The gamepad uses the shell binding modifier. The default is Super.
+Super+Tab opens the switcher until you release Super. In either mode,
+use the arrow keys or Tab to choose, Enter to open or Escape to cancel.
+
+Gamepad pointer controls pause while a fullscreen window has keyboard
+focus. MODE and the switch chord stay available. The switcher pauses
+the gamepad pointer and deactivates the focused window until it closes.
+Outside the switcher, Escape goes to clients.
+Direct evdev readers can still see gamepad events on kernels that lack
+input focus gating.
+
+Panel launchers
+
+Install a .desktop file in /usr/share/applications. The panel reads these
+files at startup and adds them in Name order after any [launcher] entries.
+Each file needs [Desktop Entry], Type=Application, Name, Exec and Icon.
+Hidden=true and NoDisplay=true hide the entry. Name supplies the tooltip.
+Exec accepts an env A=B program prefix. The panel strips the field codes
+%f, %F, %u, %U, %i, %c and %k. Use %% for a literal percent sign.
+
+Use an absolute PNG path or an icon name. The panel checks the apps
+directories in /usr/share/icons/hicolor in this order, 48x48, 64x64,
+32x32 and 128x128. It then tries /usr/share/pixmaps and finally
+/usr/share/weston/icon_window.png.
+
+Weston ships launchers for windowed Vulkan, fullscreen IOSurface and
+the terminal.
+
+Display service
+
+Run pie-weston as root with the version 1 display service running.
+It imports scanout buffers and submits complete atomic output states.
+It retains display ownership through hotplug and releases it on shutdown.
+Imported buffers remain valid through a resource reprobe.
+Old output buffers stay held until their retirement is confirmed.
+At start Weston waits up to 10 s for the display service.
+When the service stops or the session dies, Weston keeps its clients.
+It waits for the service, acquires the display again and redraws.
+Each output keeps its old frames until retirement is confirmed or a new
+session presents on that connector.
+The default runtime directory is /tmp/pie-weston-0.
+The log is /var/log/pie-weston.log.
+The pie log scope records hotplug generations and whether they need a probe.
+Notifications for an enumerated or older generation keep the output active.
+Display releases log the session and the reason for returning ownership.
+Client commits during a flip wait for PRESENTED before the next repaint.
+A fullscreen buffer awaiting retirement on this output keeps the current scanout.
+A hold from another output or display session permits composition.
+A direct import that still exceeds the cache budget uses composition.
+When the display import cache is full, unused composition imports are released
+before unused client imports. Surfaces and active display holds remain valid.
+A surface offered scan-out that stays composited with scan-out buffers for
+1 s loses the offer for 2 s, doubling up to 64 s. A buffer the display
+service refuses ends the offer at once. The pie log names offers and holds.
+Write-combined output buffers get a cached shadow image for composition.
+When output allocation fails, Weston tries again after 1, 2 and 4 s,
+then every 8 s. A try first allocates both output buffers. The output is
+enabled only when they fit. The log has one line when the retries start
+and one when the output is enabled.
+The pie log scope has one line per try.
+An output uses the current mode the display service reports. If unset,
+it uses the preferred mode, then a mode of 50 Hz or more, then the largest.
+
+Run clients from another terminal.
+
+  export XDG_RUNTIME_DIR=/tmp/pie-weston-0 WAYLAND_DISPLAY=wayland-0
+  weston-simple-iosurface
+  weston-simple-iosurface --size 320x240 --frames 600
+  weston-simple-shm
+  weston-simple-damage
+
+The IOSurface client prints presentation rates and zero-copy counts.
+With one fullscreen client, the pie log scope records a direct transition.
+A smaller buffer requires a primary plane with scaling support.
+The destination preserves the aspect ratio and is centred on the output.
+
+Set pie-scanout=never in the core section to compare pixman composition.
+Set pie-scanout=always to offer allocation feedback and skip pool and rate checks.
+Both auto and always keep the hardware format and geometry checks.
+A changed atomic configuration is checked once with TEST_ONLY. Later frames
+with the same planes, geometry and buffer layouts are committed directly.
+A failed test or commit makes the next frame test again.
+The service owns the reserved HUD plane. Client commits omit it.
+Copy displays use ordinary composition surfaces and the same ATOMIC request.
+They omit scanout feedback, zero-copy and hardware timing flags.
+One opaque fullscreen client buffer that covers the output at its size, in a
+format the copy plane takes, is copied directly.
+Other scenes are composed. The pie log scope records copied direct or
+copied composited.
+PRESENTED reports refresh zero. Fast copies are capped at the output mode rate,
+or 60 Hz if the rate is unknown. Slow copies run at their own pace.
+On a copy plane that the CPU reads, the composite buffers are cached.
+
+Boot session
+
+Install pie-session to enable the launchd job for Weston.
+The package requires init 8 and piedisplay 1.
+Its postinst loads the job when kextstat reports PIEGfx loaded.
+If the driver is missing, load PIEGfx and configure pie-session again,
+or reboot.
+Configuration waits for pending removal before loading the job.
+It reloads a job listed with a dash for its PID or with changed settings.
+Only configuration records the plist. Missing or unreadable history
+causes one reload of an existing job.
+An aborted upgrade, removal or deconfiguration restores the previous
+registration. The scripts check the registration even during a restart.
+Launchd handles startup and restarts through RunAtLoad and KeepAlive.
+The display job runs /usr/sbin/pie-gpud run.
+The backend accepts both console recovery and direct ownership.
+Removing pie-session unloads Weston.
+The boot job belongs to pie-session.
+
+The kiosk shell and headless backend are also available.

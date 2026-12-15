@@ -1,0 +1,364 @@
+Description: Build PIE input and track focus, held keys and button dispatch
+ Route MODE events and install the PIE input header.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -1246,6 +1246,8 @@
+ 	struct timespec grab_time;
+ 
+ 	struct wl_array keys;
++	struct wl_array pie_client_keys;
++	struct weston_keyboard_grab *pie_switcher;
+ 
+ 	struct {
+ 		uint32_t mods_depressed;
+@@ -1286,6 +1288,7 @@
+ 	struct weston_compositor *compositor;
+ 	struct wl_list link;
+ 	enum weston_keyboard_modifier modifier_state;
++	unsigned int pie_button_count[2];
+ 	struct weston_surface *saved_kbd_focus;
+ 	struct wl_listener saved_kbd_focus_listener;
+ 	bool use_saved_kbd_focus;
+@@ -1490,6 +1493,8 @@
+  * \ingroup compositor
+  */
+ struct weston_compositor {
++	struct weston_pie_input *pie_input;
++	enum weston_keyboard_modifier pie_binding_modifier;
+ 	struct wl_signal destroy_signal;
+ 	bool shutting_down;
+ 
+--- a/include/libweston/meson.build
++++ b/include/libweston/meson.build
+@@ -39,3 +39,8 @@
+ 	configuration: libweston_version_h
+ )
+ install_headers(version_h, subdir: dir_include_libweston_install)
++
++if is_darwin
++	install_headers('../../debian/src/include/libweston/pie-input.h',
++		subdir: dir_include_libweston_install)
++endif
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -24,8 +24,12 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Track PIE focus, keyboard state and shared pointer button dispatch. */
+ 
+ #include "config.h"
++#ifdef HAVE_PIE_INPUT
++#include <libweston/pie-input.h>
++#endif
+ 
+ #include <stdbool.h>
+ #include <stdlib.h>
+@@ -34,7 +38,7 @@
+ #include <sys/mman.h>
+ #include <assert.h>
+ #include <unistd.h>
+-#include <values.h>
++#include <float.h>
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <errno.h>
+@@ -1193,6 +1197,10 @@
+ 	uint32_t key = key_event->key;
+ 	enum wl_keyboard_key_state state = key_event->key_state;
+ 
++#ifdef HAVE_PIE_INPUT
++	if (key == BTN_MODE)
++		return;
++#endif
+ 	if (!weston_keyboard_has_focus_resource(keyboard)) {
+ 		WESTON_TRACE_ANNOTATE_FUNC(("input event flow", &key_event->base.flow),
+ 					   ("discard send key", "missing touch resource"),
+@@ -1495,6 +1503,7 @@
+ 	wl_list_init(&keyboard->focus_resource_listener.link);
+ 	keyboard->focus_resource_listener.notify = keyboard_focus_resource_destroyed;
+ 	wl_array_init(&keyboard->keys);
++	wl_array_init(&keyboard->pie_client_keys);
+ 	keyboard->default_grab.interface = &default_keyboard_grab_interface;
+ 	keyboard->default_grab.keyboard = keyboard;
+ 	keyboard->grab = &keyboard->default_grab;
+@@ -1529,6 +1538,7 @@
+ 	xkb_keymap_unref(keyboard->pending_keymap);
+ 
+ 	wl_array_release(&keyboard->keys);
++	wl_array_release(&keyboard->pie_client_keys);
+ 	wl_list_remove(&keyboard->focus_resource_listener.link);
+ 	wl_list_remove(&keyboard->timestamps_list);
+ 	free(keyboard);
+@@ -2096,6 +2106,13 @@
+ 	    (view && (pointer->sx != sx || pointer->sy != sy)))
+ 		refocus = 1;
+ 
++#ifdef HAVE_PIE_INPUT
++	if (refocus && (!view || !pointer->focus || pointer->focus->surface != view->surface)) {
++		if (pointer->sprite)
++			pointer_unmap_sprite(pointer);
++		wl_display_next_serial(display);
++	}
++#endif
+ 	if (pointer->focus_client && refocus) {
+ 		focus_resource_list = &pointer->focus_client->pointer_resources;
+ 		if (!wl_list_empty(focus_resource_list)) {
+@@ -2157,6 +2174,16 @@
+ 	wl_signal_emit(&pointer->focus_signal, pointer);
+ }
+ 
++static struct wl_array *
++keyboard_enter_keys(struct weston_keyboard *keyboard)
++{
++#ifdef HAVE_PIE_INPUT
++	return &keyboard->pie_client_keys;
++#else
++	return &keyboard->keys;
++#endif
++}
++
+ static void
+ send_enter_to_resource_list(struct wl_list *list,
+ 			    struct weston_keyboard *keyboard,
+@@ -2168,7 +2195,7 @@
+ 	wl_resource_for_each(resource, list) {
+ 		wl_keyboard_send_enter(resource, serial,
+ 				       surface->resource,
+-				       &keyboard->keys);
++				       keyboard_enter_keys(keyboard));
+ 		send_modifiers_to_resource(keyboard, resource, serial);
+ 	}
+ }
+@@ -2194,6 +2221,10 @@
+ 	if (surface && !surface->resource)
+ 		surface = NULL;
+ 
++#ifdef HAVE_PIE_INPUT
++	if (keyboard->focus != surface)
++		weston_pie_input_default_focus(seat->compositor, surface);
++#endif
+ 	focus_resource_list = &keyboard->focus_resource_list;
+ 
+ 	if (!wl_list_empty(focus_resource_list) && keyboard->focus != surface) {
+@@ -2434,12 +2465,37 @@
+ 	wl_signal_emit(&compositor->activate_signal, &activation_data);
+ }
+ 
++#ifdef HAVE_PIE_INPUT
++static bool
++pie_button_transition(struct weston_seat *seat, uint32_t button, bool pressed)
++{
++	if (button != BTN_LEFT && button != BTN_RIGHT)
++		return true;
++	unsigned int *count = &seat->pie_button_count[button == BTN_RIGHT];
++	if (pressed)
++		return (*count)++ == 0;
++	return *count && --*count == 0;
++}
++#endif
++
+ WL_EXPORT void
+ notify_button(const struct weston_pointer_button_event *event)
+ {
+ 	struct weston_seat *seat = event->base.seat;
+ 	struct weston_compositor *compositor = seat->compositor;
+ 	struct weston_pointer *pointer = weston_seat_get_pointer(seat);
++#ifdef HAVE_PIE_INPUT
++	if (event->button == BTN_MODE) {
++		weston_pie_input_event(compositor, EV_KEY, BTN_MODE, event->button_state);
++		return;
++	}
++	struct weston_pie_input *input = compositor->pie_input;
++	if (input && !pie_button_transition(seat, event->button,
++			event->button_state == WL_POINTER_BUTTON_STATE_PRESSED))
++		return;
++	if (input)
++		weston_pie_input_button_dispatch(input, true);
++#endif
+ 
+ 	if (event->button_state == WL_POINTER_BUTTON_STATE_PRESSED) {
+ 		weston_compositor_idle_inhibit(compositor);
+@@ -2462,6 +2518,10 @@
+ 	if (pointer->button_count == 1)
+ 		pointer->grab_serial =
+ 			wl_display_get_serial(compositor->wl_display);
++#ifdef HAVE_PIE_INPUT
++	if (input)
++		weston_pie_input_button_dispatch(input, false);
++#endif
+ }
+ 
+ WL_EXPORT void
+@@ -2749,6 +2809,33 @@
+ 		send_modifiers(resource, wl_display_get_serial(seat->compositor->wl_display), keyboard);
+ }
+ 
++#ifdef HAVE_PIE_INPUT
++static bool
++pie_client_key(struct weston_keyboard *keyboard, uint32_t key, bool pressed)
++{
++	struct wl_array *keys = &keyboard->pie_client_keys;
++	uint32_t *k;
++
++	if (key == BTN_MODE)
++		return false;
++	if (pressed) {
++		k = wl_array_add(keys, sizeof *k);
++		if (!k)
++			abort();
++		*k = key;
++		return true;
++	}
++	wl_array_for_each(k, keys) {
++		if (*k == key) {
++			keys->size -= sizeof *k;
++			*k = *(uint32_t *)((char *)keys->data + keys->size);
++			return true;
++		}
++	}
++	return false;
++}
++#endif
++
+ WL_EXPORT void
+ notify_key(const struct weston_key_event *key_event)
+ {
+@@ -2784,6 +2871,14 @@
+ 		weston_compositor_idle_release(compositor);
+ 	}
+ 
++#ifdef HAVE_PIE_INPUT
++	if (key == BTN_MODE) {
++		weston_pie_input_event(compositor, EV_KEY, key, state);
++		return;
++	}
++	if (!pie_client_key(keyboard, key, state == WL_KEYBOARD_KEY_STATE_PRESSED))
++		goto update;
++#endif
+ 	if (grab == &keyboard->default_grab ||
+ 	    grab == &keyboard->input_method_grab) {
+ 		weston_compositor_run_key_binding(compositor, keyboard, &time,
+@@ -2791,8 +2886,15 @@
+ 		grab = keyboard->grab;
+ 	}
+ 
++#ifdef HAVE_PIE_INPUT
++	if (grab == keyboard->pie_switcher && state == WL_KEYBOARD_KEY_STATE_PRESSED)
++		pie_client_key(keyboard, key, false);
++#endif
+ 	grab->interface->key(grab, key_event);
+ 
++#ifdef HAVE_PIE_INPUT
++update:
++#endif
+ 	if (keyboard->pending_keymap &&
+ 	    keyboard->keys.size == 0)
+ 		update_keymap(seat);
+@@ -2850,15 +2952,24 @@
+ 	struct weston_compositor *compositor = seat->compositor;
+ 	struct weston_keyboard *keyboard = weston_seat_get_keyboard(seat);
+ 	struct weston_surface *surface;
+-	uint32_t *k, serial;
+-
+-	serial = wl_display_next_serial(compositor->wl_display);
++	uint32_t *k;
++#ifndef HAVE_PIE_INPUT
++	uint32_t serial = wl_display_next_serial(compositor->wl_display);
++#endif
+ 	wl_array_copy(&keyboard->keys, keys);
++#ifdef HAVE_PIE_INPUT
++	keyboard->pie_client_keys.size = 0;
++#endif
+ 	wl_array_for_each(k, &keyboard->keys) {
++#ifdef HAVE_PIE_INPUT
++		pie_client_key(keyboard, *k, true);
++#endif
+ 		weston_compositor_idle_inhibit(compositor);
++#ifndef HAVE_PIE_INPUT
+ 		if (update_state == STATE_UPDATE_AUTOMATIC)
+ 			update_modifier_state(seat, serial, *k,
+ 					      WL_KEYBOARD_KEY_STATE_PRESSED);
++#endif
+ 	}
+ 
+ 	surface = seat->saved_kbd_focus;
+@@ -3812,7 +3923,7 @@
+ 		wl_keyboard_send_enter(cr,
+ 				       keyboard->focus_serial,
+ 				       surface->resource,
+-				       &keyboard->keys);
++				       keyboard_enter_keys(keyboard));
+ 
+ 		send_modifiers_to_resource(keyboard,
+ 					   cr,
+--- a/libweston/launcher-libseat.c
++++ b/libweston/launcher-libseat.c
+@@ -22,6 +22,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Register evdev devices with PIE input. */
+ 
+ #include "config.h"
+ 
+@@ -41,6 +42,9 @@
+ #include <libseat.h>
+ 
+ #include <libweston/libweston.h>
++#ifdef HAVE_PIE_INPUT
++#include <libweston/pie-input.h>
++#endif
+ #include <libweston/weston-log.h>
+ #include "weston-log-internal.h"
+ #include "backend.h"
+@@ -132,6 +136,10 @@
+ 		goto err_fd;
+ 	}
+ 	dev->fsdev = st.st_rdev;
++#ifdef HAVE_PIE_INPUT
++	if (weston_pie_input_open(wl->compositor, path, dev->fd) < 0)
++		goto err_fd;
++#endif
+ 
+ 	wl_list_insert(&wl->devices, &dev->link);
+ 	return dev->fd;
+@@ -158,6 +166,9 @@
+ 		return;
+ 	}
+ 
++#ifdef HAVE_PIE_INPUT
++	weston_pie_input_close(wl->compositor, fd);
++#endif
+ 	if (libseat_close_device(wl->seat, dev->device_id) == -1) {
+ 		weston_log("libseat: Could not close device %d",
+ 				dev->device_id);
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -132,6 +132,8 @@
+ endif
+ 
+ if is_darwin
++	config_h.set('HAVE_PIE_INPUT', '1')
++	srcs_libweston += '../debian/src/libweston/pie-input.c'
+ 	config_h.set('HAVE_PIE_IOSURFACE', '1')
+ 	srcs_libweston += [
+ 		'../debian/src/libweston/iosurface-buffer.c',
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -889,6 +889,11 @@
+ 
+ /* Surface state helpers from surface-state.c */
+ 
++#ifdef HAVE_PIE_INPUT
++void
++weston_pie_input_button_dispatch(struct weston_pie_input *input, bool begin);
++#endif
++
+ void
+ weston_surface_commit(struct weston_surface *surface);
+ 

@@ -1,0 +1,2 @@
+foreign-arch libweston/alpha-modifier\.c The alpha blending protocol in libweston. C code for every architecture.
+foreign-arch libweston/alpha-modifier\.h The alpha blending protocol in libweston. A header for every architecture.

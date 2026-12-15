@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+# Usage: pie-weston [WESTON-OPTION...]
+# Clients use XDG_RUNTIME_DIR=/tmp/pie-weston-0 and WAYLAND_DISPLAY=wayland-0.
+# PIE_WESTON_LOG selects the log file.
+
+set -eu
+if [ "$(id -u)" != 0 ]; then
+	echo 'pie-weston: run as root' >&2
+	exit 1
+fi
+umask 077
+XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/pie-weston-0}
+case "$XDG_RUNTIME_DIR" in
+	/*) ;;
+	*) echo 'pie-weston: runtime directory must be an absolute path' >&2; exit 1 ;;
+esac
+if [ -L "$XDG_RUNTIME_DIR" ]; then
+	echo 'pie-weston: runtime directory is a symlink' >&2
+	exit 1
+fi
+if [ ! -e "$XDG_RUNTIME_DIR" ]; then
+	mkdir -m700 "$XDG_RUNTIME_DIR"
+fi
+if [ ! -d "$XDG_RUNTIME_DIR" ] || [ "$(stat -f %u "$XDG_RUNTIME_DIR")" != 0 ] ||
+   [ "$(stat -f %Lp "$XDG_RUNTIME_DIR")" != 700 ]; then
+	echo 'pie-weston: runtime directory must be owned by root with mode 0700' >&2
+	exit 1
+fi
+export XDG_RUNTIME_DIR
+export LIBSEAT_BACKEND=noop
+export SHELL=${SHELL:-/bin/sh}
+log=${PIE_WESTON_LOG:-/var/log/pie-weston.log}
+exec /usr/bin/weston --backend=pie --renderer=pixman \
+	--socket=wayland-0 --logger-scopes=log,pie --log="$log" "$@"

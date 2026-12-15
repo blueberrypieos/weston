@@ -1,0 +1,866 @@
+Description: Use Darwin clocks, pipes and event timers
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/clients/terminal.c
++++ b/clients/terminal.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-14: Use Darwin terminal interfaces. */
+ 
+ #include "config.h"
+ 
+@@ -33,10 +34,17 @@
+ #include <unistd.h>
+ #include <math.h>
+ #include <time.h>
++#ifdef __MACH__
++#include <sys/ioctl.h>
++#include <util.h>
++#else
+ #include <pty.h>
++#endif
+ #include <ctype.h>
+ #include <cairo.h>
++#ifndef __MACH__
+ #include <sys/epoll.h>
++#endif
+ #include <wchar.h>
+ #include <locale.h>
+ #include <errno.h>
+@@ -2929,6 +2937,10 @@
+ 	}
+ }
+ 
++#ifdef __MACH__
++
++#undef howmany
++#endif
+ #ifndef howmany
+ #define howmany(x, y) (((x) + ((y) - 1)) / (y))
+ #endif
+--- a/clients/window.c
++++ b/clients/window.c
+@@ -21,6 +21,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-14: Register and dispatch Darwin events and report filter failures. */
+ 
+ #include "config.h"
+ 
+@@ -38,8 +39,11 @@
+ #include <time.h>
+ #include <cairo.h>
+ #include <sys/mman.h>
++#ifdef __MACH__
++#include <sys/event.h>
++#else
+ #include <sys/epoll.h>
+-#include <sys/timerfd.h>
++#endif
+ #include <stdbool.h>
+ 
+ 
+@@ -62,6 +66,7 @@
+ #include "tablet-unstable-v2-client-protocol.h"
+ #include "shared/os-compatibility.h"
+ #include "shared/string-helpers.h"
++#include "shared/timespec-util.h"
+ #include "libweston/matrix.h"
+ 
+ #include "window.h"
+@@ -106,6 +111,7 @@
+ 	struct task display_task;
+ 
+ 	int epoll_fd;
++	bool event_error;
+ 	struct wl_list deferred_list;
+ 
+ 	int running;
+@@ -4161,8 +4167,18 @@
+ {
+ 	int p[2];
+ 
++#ifdef HAVE_PIPE2
+ 	if (pipe2(p, O_CLOEXEC) == -1)
+ 		return;
++#else
++	if (pipe(p) == -1)
++		return;
++	if (os_fd_set_cloexec(p[0]) == -1 || os_fd_set_cloexec(p[1]) == -1) {
++		close(p[0]);
++		close(p[1]);
++		return;
++	}
++#endif
+ 
+ 	wl_data_offer_receive(offer->offer, mime_type, p[1]);
+ 	close(p[1]);
+@@ -6908,11 +6924,14 @@
+ }
+ 
+ static void
++display_modify_fd(struct display *display,
++		  int fd, uint32_t events, struct task *task);
++
++static void
+ handle_display_data(struct task *task, uint32_t events)
+ {
+ 	struct display *display =
+ 		container_of(task, struct display, display_task);
+-	struct epoll_event ep;
+ 	int ret;
+ 
+ 	display->display_fd_events = events;
+@@ -6934,10 +6953,9 @@
+ 	if (events & EPOLLOUT) {
+ 		ret = wl_display_flush(display->display);
+ 		if (ret == 0) {
+-			ep.events = EPOLLIN | EPOLLERR | EPOLLHUP;
+-			ep.data.ptr = &display->display_task;
+-			epoll_ctl(display->epoll_fd, EPOLL_CTL_MOD,
+-				  display->display_fd, &ep);
++			display_modify_fd(display, display->display_fd,
++					  EPOLLIN | EPOLLERR | EPOLLHUP,
++					  &display->display_task);
+ 		} else if (ret == -1 && errno != EAGAIN) {
+ 			display_exit(display);
+ 			return;
+@@ -6983,19 +7001,37 @@
+ 		return NULL;
+ 	}
+ 
++#ifdef __MACH__
++	d->epoll_fd = os_kqueue_create_cloexec();
++	if (d->epoll_fd < 0) {
++		fprintf(stderr, "kqueue creation failed: %s\n", strerror(errno));
++		xkb_context_unref(d->xkb_context);
++		wl_display_disconnect(d->display);
++		free(d);
++		return NULL;
++	}
++#else
+ 	d->epoll_fd = os_epoll_create_cloexec();
++#endif
+ 	d->display_fd = wl_display_get_fd(d->display);
+ 	d->display_task.run = handle_display_data;
+ 	display_watch_fd(d, d->display_fd, EPOLLIN | EPOLLERR | EPOLLHUP,
+ 			 &d->display_task);
+ 
++	if (d->event_error) {
++		close(d->epoll_fd);
++		xkb_context_unref(d->xkb_context);
++		wl_display_disconnect(d->display);
++		free(d);
++		return NULL;
++	}
+ 	d->registry = wl_display_get_registry(d->display);
+ 	wl_registry_add_listener(d->registry, &registry_listener, d);
+ 
+ 	/* Two roundtrips to get the global and then the events of listeners
+ 	 * that we register on such globals. */
+ 	if (wl_display_roundtrip(d->display) < 0 ||
+-	    wl_display_roundtrip(d->display) < 0) {
++	    wl_display_roundtrip(d->display) < 0 || d->event_error) {
+ 		fprintf(stderr, "Failed to process Wayland connection: %s\n",
+ 			strerror(errno));
+ 		display_destroy(d);
+@@ -7174,6 +7210,78 @@
+ 	wl_list_insert(&display->deferred_list, &task->link);
+ }
+ 
++#ifdef __MACH__
++
++static void
++display_kqueue_set(struct display *display,
++		   int fd, uint32_t events, struct task *task)
++{
++	struct kevent changes[2], results[2];
++
++	EV_SET(&changes[0], fd, EVFILT_READ,
++	       ((events & EPOLLIN) ? EV_ADD : EV_DELETE) | EV_RECEIPT,
++	       0, 0, task);
++	EV_SET(&changes[1], fd, EVFILT_WRITE,
++	       ((events & EPOLLOUT) ? EV_ADD : EV_DELETE) | EV_RECEIPT,
++	       0, 0, task);
++
++	int count = kevent(display->epoll_fd, changes, 2, results, 2, NULL);
++	int error = count < 0 ? errno : count != 2 ? EIO : 0;
++	for (int i = 0; i < count && !error; i++) {
++		if (!(results[i].flags & EV_ERROR) || results[i].filter != changes[i].filter)
++			error = EIO;
++		else if (results[i].data &&
++			 !(results[i].data == ENOENT && (changes[i].flags & EV_DELETE)))
++			error = results[i].data;
++	}
++	if (error) {
++		fprintf(stderr, "kevent registration for fd %d failed: %s\n",
++			fd, strerror(error));
++		display->event_error = true;
++		display_exit(display);
++	}
++}
++
++static uint32_t
++kevent_to_epoll(const struct kevent *ev)
++{
++	uint32_t events = 0;
++
++	if (ev->flags & EV_ERROR)
++		return EPOLLERR;
++	if (ev->filter == EVFILT_READ)
++		events |= EPOLLIN;
++	else if (ev->filter == EVFILT_WRITE)
++		events |= EPOLLOUT;
++	if (ev->flags & EV_EOF) {
++		events |= EPOLLHUP;
++		if (ev->fflags != 0)
++			events |= EPOLLERR;
++	}
++
++	return events;
++}
++
++void
++display_watch_fd(struct display *display,
++		 int fd, uint32_t events, struct task *task)
++{
++	display_kqueue_set(display, fd, events, task);
++}
++
++void
++display_unwatch_fd(struct display *display, int fd)
++{
++	display_kqueue_set(display, fd, 0, NULL);
++}
++
++static void
++display_modify_fd(struct display *display,
++		  int fd, uint32_t events, struct task *task)
++{
++	display_kqueue_set(display, fd, events, task);
++}
++#else
+ void
+ display_watch_fd(struct display *display,
+ 		 int fd, uint32_t events, struct task *task)
+@@ -7192,6 +7300,18 @@
+ }
+ 
+ static void
++display_modify_fd(struct display *display,
++		  int fd, uint32_t events, struct task *task)
++{
++	struct epoll_event ep;
++
++	ep.events = events;
++	ep.data.ptr = task;
++	epoll_ctl(display->epoll_fd, EPOLL_CTL_MOD, fd, &ep);
++}
++#endif
++
++static void
+ run_deferred_tasks(struct display *display)
+ {
+ 	struct task *task;
+@@ -7208,11 +7328,17 @@
+ display_run(struct display *display)
+ {
+ 	struct task *task;
++#ifdef __MACH__
++	struct kevent ev[16];
++	uint32_t events;
++	int j;
++#else
+ 	struct epoll_event ep[16];
++#endif
+ 	int i, count, ret;
+ 
+ 	display->running = 1;
+-	while (1) {
++	while (!display->event_error) {
+ 		/*
+ 		 * Run the deferred tasks at least once. The loop below also run
+ 		 * deferred tasks, but it will handle the deferred tasks created
+@@ -7249,17 +7375,45 @@
+ 
+ 		ret = wl_display_flush(display->display);
+ 		if (ret < 0 && errno == EAGAIN) {
+-			ep[0].events =
+-				EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP;
+-			ep[0].data.ptr = &display->display_task;
+-
+-			epoll_ctl(display->epoll_fd, EPOLL_CTL_MOD,
+-				  display->display_fd, &ep[0]);
++			display_modify_fd(display, display->display_fd,
++					  EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP,
++					  &display->display_task);
+ 		} else if (ret < 0) {
+ 			wl_display_cancel_read(display->display);
+ 			break;
+ 		}
+ 
++#ifdef __MACH__
++		if (display->event_error) {
++			wl_display_cancel_read(display->display);
++			break;
++		}
++		count = kevent(display->epoll_fd, NULL, 0,
++			       ev, ARRAY_LENGTH(ev), NULL);
++		if (count < 0) {
++			int error = errno;
++			wl_display_cancel_read(display->display);
++			if (error == EINTR)
++				continue;
++			fprintf(stderr, "kevent wait failed: %s\n", strerror(error));
++			break;
++		}
++		display->display_fd_was_read = false;
++
++		for (i = 0; i < count; i++) {
++			task = ev[i].udata;
++			if (!task)
++				continue;
++			events = kevent_to_epoll(&ev[i]);
++			for (j = i + 1; j < count; j++) {
++				if (ev[j].udata == task) {
++					events |= kevent_to_epoll(&ev[j]);
++					ev[j].udata = NULL;
++				}
++			}
++			task->run(task, events);
++		}
++#else
+ 		count = epoll_wait(display->epoll_fd,
+ 				   ep, ARRAY_LENGTH(ep), -1);
+ 		display->display_fd_was_read = false;
+@@ -7267,6 +7421,7 @@
+ 			task = ep[i].data.ptr;
+ 			task->run(task, ep[i].events);
+ 		}
++#endif
+ 		if (!display->display_fd_was_read)
+ 			wl_display_cancel_read(display->display);
+ 	}
+@@ -7332,8 +7487,8 @@
+ static void
+ toytimer_fire(struct task *tsk, uint32_t events)
+ {
+-	uint64_t e;
+ 	struct toytimer *tt;
++	int ret;
+ 
+ 	tt = container_of(tsk, struct toytimer, tsk);
+ 
+@@ -7343,16 +7498,19 @@
+ 	if (!(events & EPOLLIN))
+ 		return;
+ 
+-	if (read(tt->fd, &e, sizeof e) != sizeof e) {
+-		/* If we change the timer between the fd becoming
+-		 * readable and getting here, there'll be nothing to
+-		 * read and we get EAGAIN. */
+-		if (errno != EAGAIN)
++	ret = os_timer_consume(tt->fd);
++	if (ret <= 0) {
++		if (ret < 0)
+ 			fprintf(stderr, "timer read failed: %s\n",
+ 				strerror(errno));
+ 		return;
+ 	}
+ 
++	if (tt->interval > 0 && os_timer_arm(tt->fd, tt->interval) < 0) {
++		fprintf(stderr, "timer setup failed: %s\n", strerror(errno));
++		abort();
++	}
++
+ 	tt->callback(tt);
+ }
+ 
+@@ -7362,7 +7520,7 @@
+ {
+ 	memset(tt, 0, sizeof *tt);
+ 
+-	tt->fd = timerfd_create(clock, TFD_CLOEXEC | TFD_NONBLOCK);
++	tt->fd = os_timer_create();
+ 	if (tt->fd == -1) {
+ 		fprintf(stderr, "creating timer failed: %s\n",
+ 			strerror(errno));
+@@ -7388,7 +7546,8 @@
+ {
+ 	int ret;
+ 
+-	ret = timerfd_settime(tt->fd, 0, its, NULL);
++	tt->interval = timespec_to_nsec(&its->it_interval);
++	ret = os_timer_arm(tt->fd, timespec_to_nsec(&its->it_value));
+ 	if (ret < 0) {
+ 		fprintf(stderr, "timer setup failed: %s\n", strerror(errno));
+ 		abort();
+--- a/clients/window.h
++++ b/clients/window.h
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-14: Declare Darwin event and timer types. */
+ 
+ #ifndef _WINDOW_H_
+ #define _WINDOW_H_
+@@ -28,6 +29,20 @@
+ 
+ #include <stdint.h>
+ #include <time.h>
++#ifdef __MACH__
++
++#define EPOLLIN		0x001
++#define EPOLLOUT	0x004
++#define EPOLLERR	0x008
++#define EPOLLHUP	0x010
++#endif
++#ifndef HAVE_STRUCT_ITIMERSPEC
++
++struct itimerspec {
++	struct timespec it_interval;
++	struct timespec it_value;
++};
++#endif
+ #include <xkbcommon/xkbcommon.h>
+ #include <wayland-client.h>
+ #include <cairo.h>
+@@ -835,6 +850,7 @@
+ 	struct task tsk;
+ 	int fd;
+ 	toytimer_cb callback;
++	int64_t interval;
+ };
+ 
+ void
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -27,6 +27,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Configure PIE displays, handle output retries and select Darwin clocks. */
+ 
+ #include "config.h"
+ 
+@@ -46,7 +47,7 @@
+ #include <linux/input.h>
+ #include <sys/time.h>
+ #include <libdisplay-info/info.h>
+-#include <linux/limits.h>
++#include <limits.h>
+ 
+ #include "weston.h"
+ #include <libweston/libweston.h>
+@@ -866,8 +867,15 @@
+ 		[CLOCK_REALTIME] =		"CLOCK_REALTIME",
+ 		[CLOCK_MONOTONIC] =		"CLOCK_MONOTONIC",
+ 		[CLOCK_MONOTONIC_RAW] =		"CLOCK_MONOTONIC_RAW",
++#ifdef CLOCK_REALTIME_COARSE
+ 		[CLOCK_REALTIME_COARSE] =	"CLOCK_REALTIME_COARSE",
++#endif
++#ifdef CLOCK_MONOTONIC_COARSE
+ 		[CLOCK_MONOTONIC_COARSE] =	"CLOCK_MONOTONIC_COARSE",
++#endif
++#ifdef CLOCK_UPTIME_RAW
++		[CLOCK_UPTIME_RAW] =		"CLOCK_UPTIME_RAW",
++#endif
+ #ifdef CLOCK_BOOTTIME
+ 		[CLOCK_BOOTTIME] =		"CLOCK_BOOTTIME",
+ #endif
+--- a/libweston/backend.h
++++ b/libweston/backend.h
+@@ -24,6 +24,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Select Darwin presentation clocks. */
+ 
+ /*
+  * This header contains the libweston ABI exported only for internal backends.
+@@ -32,10 +33,17 @@
+ #ifndef LIBWESTON_BACKEND_INTERNAL_H
+ #define LIBWESTON_BACKEND_INTERNAL_H
+ 
++#ifdef __MACH__
++
++#define WESTON_PRESENTATION_CLOCKS_SOFTWARE \
++	((1 << CLOCK_MONOTONIC) | \
++	 (1 << CLOCK_MONOTONIC_RAW))
++#else
+ #define WESTON_PRESENTATION_CLOCKS_SOFTWARE \
+ 	((1 << CLOCK_MONOTONIC) | \
+ 	 (1 << CLOCK_MONOTONIC_RAW) | \
+ 	 (1 << CLOCK_MONOTONIC_COARSE))
++#endif
+ 
+ struct weston_hdr_metadata_type1;
+ 
+--- a/libweston/clipboard.c
++++ b/libweston/clipboard.c
+@@ -22,6 +22,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Set close-on-exec on clipboard pipes. */
+ 
+ #include "config.h"
+ 
+@@ -36,6 +37,7 @@
+ #include <libweston/libweston.h>
+ #include "libweston-internal.h"
+ #include "shared/helpers.h"
++#include "shared/os-compatibility.h"
+ 
+ struct clipboard_source {
+ 	struct weston_data_source base;
+@@ -260,8 +262,18 @@
+ 
+ 	mime_types = source->mime_types.data;
+ 
++#ifdef HAVE_PIPE2
+ 	if (!mime_types || pipe2(p, O_CLOEXEC) == -1)
+ 		return;
++#else
++	if (!mime_types || pipe(p) == -1)
++		return;
++	if (os_fd_set_cloexec(p[0]) == -1 || os_fd_set_cloexec(p[1]) == -1) {
++		close(p[0]);
++		close(p[1]);
++		return;
++	}
++#endif
+ 
+ 	source->send(source, mime_types[0], p[1]);
+ 
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -25,6 +25,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Manage IOSurface lifetimes, subsurface links, repaint timers and output feedback. */
+ 
+ #include "config.h"
+ 
+@@ -38,7 +39,6 @@
+ #include <assert.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+-#include <sys/timerfd.h>
+ #include <sys/wait.h>
+ #include <sys/socket.h>
+ #include <sys/utsname.h>
+@@ -4226,7 +4226,6 @@
+ 	struct weston_output *output;
+ 	bool any_should_repaint = false;
+ 	struct timespec now;
+-	struct itimerspec next_time_its = { 0 };
+ 	int64_t nsec_to_next = INT64_MAX;
+ 
+ 	weston_compositor_read_presentation_clock(compositor, &now);
+@@ -4286,8 +4285,10 @@
+ 	if (nsec_to_next < 1)
+ 		nsec_to_next = 1;
+ 
+-	timespec_from_nsec(&next_time_its.it_value, nsec_to_next);
+-	timerfd_settime(compositor->repaint_timer_fd, 0, &next_time_its, NULL);
++	if (os_timer_arm(compositor->repaint_timer_fd, nsec_to_next) < 0) {
++		weston_log("Failed to arm the repaint timer: %s\n", strerror(errno));
++		weston_compositor_exit_with_code(compositor, EXIT_FAILURE);
++	}
+ }
+ 
+ WL_EXPORT void
+@@ -4394,14 +4395,8 @@
+ 	struct weston_output *output;
+ 	struct timespec now;
+ 	int ret = 0;
+-	uint64_t e;
+-	ssize_t size;
+-
+-	do {
+-		size = read(compositor->repaint_timer_fd, &e, sizeof e);
+-	} while (size < 0 && errno == EINTR);
+ 
+-	if (size < 0)
++	if (os_timer_consume(compositor->repaint_timer_fd) < 0)
+ 		weston_log("repaint timer read failed: %s\n", strerror(errno));
+ 
+ 	/* We may have transactions with constraints that cleared after
+@@ -10573,7 +10568,7 @@
+ 	loop = wl_display_get_event_loop(ec->wl_display);
+ 	ec->idle_source = wl_event_loop_add_timer(loop, idle_handler, ec);
+ 
+-	ec->repaint_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
++	ec->repaint_timer_fd = os_timer_create();
+ 	if (ec->repaint_timer_fd < 0)
+ 		goto fail;
+ 	ec->repaint_timer_source =
+@@ -10715,8 +10710,13 @@
+ {
+ 	/* In order of preference */
+ 	static const clockid_t clocks[] = {
++#ifdef __MACH__
++		CLOCK_MONOTONIC,
++#endif
+ 		CLOCK_MONOTONIC_RAW,	/* no jumps, no crawling */
++#ifdef CLOCK_MONOTONIC_COARSE
+ 		CLOCK_MONOTONIC_COARSE,	/* no jumps, may crawl, fast & coarse */
++#endif
+ 		CLOCK_MONOTONIC,	/* no jumps, may crawl */
+ 	};
+ 	struct timespec ts;
+--- a/libweston/surface-state.c
++++ b/libweston/surface-state.c
+@@ -25,6 +25,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Queue synchronized content, timing, positions and stacking on IOSurface timelines. */
+ 
+ #include "config.h"
+ 
+@@ -40,7 +41,6 @@
+ #include "shared/timespec-util.h"
+ #include "shared/weston-assert.h"
+ #include "shared/xalloc.h"
+-#include <sys/timerfd.h>
+ #include "timeline.h"
+ #include "weston-trace.h"
+ 
+--- a/libweston/weston-log.c
++++ b/libweston/weston-log.c
+@@ -23,6 +23,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Open log streams with funopen on Darwin. */
+ 
+ #include "config.h"
+ 
+@@ -587,6 +588,14 @@
+ 	return size;
+ }
+ 
++#ifdef __MACH__
++static int
++input_stream_write_bsd(void *cookie, const char *buf, int size)
++{
++	return (int) input_stream_write(cookie, buf, (size_t) size);
++}
++#endif
++
+ static int
+ input_stream_close(void *cookie)
+ {
+@@ -653,10 +662,12 @@
+ {
+ 	struct weston_log_scope *scope;
+ 	struct weston_log_subscription *pending_sub = NULL;
++#ifndef __MACH__
+ 	const cookie_io_functions_t input_stream_io_funcs = {
+ 		.write = input_stream_write,
+ 		.close = input_stream_close,
+ 	};
++#endif
+ 
+ 	if (!name || !description) {
+ 		fprintf(stderr, "Error: cannot add a debug scope without name or description.\n");
+@@ -689,7 +700,13 @@
+ 	scope->user_data = user_data;
+ 	wl_list_init(&scope->subscription_list);
+ 
++#ifdef __MACH__
++
++	scope->input_stream = funopen(scope, NULL, input_stream_write_bsd,
++				      NULL, input_stream_close);
++#else
+ 	scope->input_stream = fopencookie(scope, "w", input_stream_io_funcs);
++#endif
+ 
+ 	if (!scope->name || !scope->desc || !scope->input_stream) {
+ 		fprintf(stderr, "Error adding debug scope '%s': out of memory or cookie.\n",
+--- a/meson.build
++++ b/meson.build
+@@ -96,7 +96,7 @@
+ 
+ optional_libc_funcs = [
+ 	'mkostemp', 'strchrnul', 'initgroups', 'posix_fallocate',
+-	'memfd_create', 'unreachable',
++	'memfd_create', 'unreachable', 'pipe2',
+ ]
+ foreach func : optional_libc_funcs
+ 	if cc.has_function(func)
+@@ -104,6 +104,10 @@
+ 	endif
+ endforeach
+ 
++if cc.has_type('struct itimerspec', prefix: '#include <time.h>')
++	config_h.set('HAVE_STRUCT_ITIMERSPEC', 1)
++endif
++
+ optional_system_headers = [
+ 	'linux/sync_file.h'
+ ]
+@@ -127,6 +131,9 @@
+ env_modmap = ''
+ 
+ config_h.set('_FILE_OFFSET_BITS', '64')
++if is_darwin
++	config_h.set('program_invocation_short_name', 'getprogname()')
++endif
+ config_h.set('_GNU_SOURCE', '1')
+ config_h.set('_ALL_SOURCE', '1')
+ config_h.set('EGL_NO_X11', '1')
+--- a/shared/os-compatibility.c
++++ b/shared/os-compatibility.c
+@@ -22,6 +22,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Implement Darwin file and timer operations. */
+ 
+ #include "config.h"
+ 
+@@ -30,7 +31,12 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
++#ifdef __MACH__
++#include <sys/event.h>
++#else
+ #include <sys/epoll.h>
++#include <sys/timerfd.h>
++#endif
+ #include <string.h>
+ #include <stdlib.h>
+ #include <libweston/zalloc.h>
+@@ -114,6 +120,14 @@
+ 	return -1;
+ }
+ 
++#ifdef __MACH__
++int
++os_kqueue_create_cloexec(void)
++{
++
++	return set_cloexec_or_close(kqueue());
++}
++#else
+ int
+ os_epoll_create_cloexec(void)
+ {
+@@ -130,6 +144,66 @@
+ 	fd = epoll_create(1);
+ 	return set_cloexec_or_close(fd);
+ }
++#endif
++
++int
++os_timer_create(void)
++{
++#ifdef __MACH__
++	return os_kqueue_create_cloexec();
++#else
++	return timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
++#endif
++}
++
++int
++os_timer_arm(int fd, int64_t nsec)
++{
++#ifdef __MACH__
++	struct kevent kev;
++
++	if (nsec <= 0) {
++		EV_SET(&kev, 0, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
++		if (kevent(fd, &kev, 1, NULL, 0, NULL) < 0 && errno != ENOENT)
++			return -1;
++		return 0;
++	}
++
++	EV_SET(&kev, 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
++	       NOTE_NSECONDS | NOTE_CRITICAL, nsec, NULL);
++	return kevent(fd, &kev, 1, NULL, 0, NULL);
++#else
++	struct itimerspec its = { 0 };
++
++	if (nsec > 0) {
++		its.it_value.tv_sec = nsec / 1000000000;
++		its.it_value.tv_nsec = nsec % 1000000000;
++	}
++	return timerfd_settime(fd, 0, &its, NULL);
++#endif
++}
++
++int
++os_timer_consume(int fd)
++{
++#ifdef __MACH__
++	struct kevent kev;
++	struct timespec zero = { 0, 0 };
++
++	return kevent(fd, NULL, 0, &kev, 1, &zero);
++#else
++	uint64_t expirations;
++	ssize_t len;
++
++	do {
++		len = read(fd, &expirations, sizeof expirations);
++	} while (len < 0 && errno == EINTR);
++
++	if (len < 0)
++		return errno == EAGAIN ? 0 : -1;
++	return 1;
++#endif
++}
+ 
+ static int
+ create_tmpfile_cloexec(char *tmpname)
+--- a/shared/os-compatibility.h
++++ b/shared/os-compatibility.h
+@@ -22,12 +22,14 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Declare portable file and timer operations. */
+ 
+ #ifndef OS_COMPATIBILITY_H
+ #define OS_COMPATIBILITY_H
+ 
+ #include "config.h"
+ 
++#include <stdint.h>
+ #include <sys/types.h>
+ 
+ int
+@@ -39,8 +41,22 @@
+ int
+ os_socketpair_cloexec(int domain, int type, int protocol, int *sv);
+ 
++#ifdef __MACH__
++int
++os_kqueue_create_cloexec(void);
++#else
+ int
+ os_epoll_create_cloexec(void);
++#endif
++
++int
++os_timer_create(void);
++
++int
++os_timer_arm(int fd, int64_t nsec);
++
++int
++os_timer_consume(int fd);
+ 
+ int
+ os_create_anonymous_file(off_t size);

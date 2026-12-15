@@ -1,0 +1,1412 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: weston
+Upstream-Contact: https://gitlab.freedesktop.org/wayland/weston/-/issues
+Source: https://gitlab.freedesktop.org/wayland/weston
+ tag 16.0.1 (commit 3e89ccc98eb30614979507669070a129a63aa16a)
+Files-Excluded: *
+Files-Included:
+ COPYING
+ clients/desktop-shell.c
+ clients/keyboard.c
+ clients/meson.build
+ clients/simple-damage.c
+ clients/simple-shm.c
+ clients/simple-vulkan.c
+ clients/simple_vulkan_fragment_shader.frag
+ clients/simple_vulkan_vertex_shader.vert
+ clients/terminal.c
+ clients/weston-debug.c
+ clients/window.c
+ clients/window.h
+ data/COPYING
+ data/background.png
+ data/border.png
+ data/fullscreen.png
+ data/home.png
+ data/icon_editor.png
+ data/icon_flower.png
+ data/icon_ivi_clickdot.png
+ data/icon_ivi_flower.png
+ data/icon_ivi_simple-egl-vertical.png
+ data/icon_ivi_simple-egl.png
+ data/icon_ivi_simple-shm.png
+ data/icon_ivi_smoke.png
+ data/icon_terminal.png
+ data/icon_window.png
+ data/meson.build
+ data/panel.png
+ data/pattern.png
+ data/random.png
+ data/sidebyside.png
+ data/sign_close.png
+ data/sign_maximize.png
+ data/sign_minimize.png
+ data/tiling.png
+ data/wayland.png
+ data/wayland.svg
+ desktop-shell/*
+ frontend/config-helpers.c
+ frontend/executable.c
+ frontend/main.c
+ frontend/meson.build
+ frontend/text-backend.c
+ frontend/weston-private.h
+ frontend/weston-screenshooter.c
+ frontend/weston.desktop
+ frontend/weston.h
+ include/*
+ ivi-shell/meson.build
+ kiosk-shell/*
+ libweston/alpha-modifier.c
+ libweston/alpha-modifier.h
+ libweston/animation.c
+ libweston/auth.c
+ libweston/backend-drm/drm-kms-enums.h
+ libweston/backend-drm/meson.build
+ libweston/backend-headless/*
+ libweston/backend-pipewire/meson.build
+ libweston/backend-rdp/meson.build
+ libweston/backend-vnc/meson.build
+ libweston/backend-wayland/meson.build
+ libweston/backend-x11/meson.build
+ libweston/backend.h
+ libweston/bindings.c
+ libweston/clipboard.c
+ libweston/color-lcms/meson.build
+ libweston/color-management.c
+ libweston/color-management.h
+ libweston/color-noop.c
+ libweston/color-operations.c
+ libweston/color-operations.h
+ libweston/color-profile-param-builder.c
+ libweston/color-properties.c
+ libweston/color-properties.h
+ libweston/color-representation.c
+ libweston/color-representation.h
+ libweston/color.c
+ libweston/color.h
+ libweston/commit-timing.c
+ libweston/commit-timing.h
+ libweston/compositor.c
+ libweston/content-protection.c
+ libweston/data-device.c
+ libweston/desktop/client.c
+ libweston/desktop/internal.h
+ libweston/desktop/libweston-desktop.c
+ libweston/desktop/meson.build
+ libweston/desktop/seat.c
+ libweston/desktop/surface.c
+ libweston/desktop/xdg-shell.c
+ libweston/desktop/xwayland.c
+ libweston/drm-formats.c
+ libweston/fifo.c
+ libweston/fifo.h
+ libweston/git-version.h.meson
+ libweston/id-number-allocator.c
+ libweston/id-number-allocator.h
+ libweston/input.c
+ libweston/launcher-impl.h
+ libweston/launcher-libseat.c
+ libweston/launcher-util.c
+ libweston/launcher-util.h
+ libweston/libinput-device.c
+ libweston/libinput-device.h
+ libweston/libinput-seat.c
+ libweston/libinput-seat.h
+ libweston/libweston-internal.h
+ libweston/linux-dmabuf.c
+ libweston/linux-dmabuf.h
+ libweston/linux-explicit-synchronization.c
+ libweston/linux-explicit-synchronization.h
+ libweston/linux-sync-file-uapi.h
+ libweston/linux-sync-file.c
+ libweston/linux-sync-file.h
+ libweston/log.c
+ libweston/meson.build
+ libweston/noop-renderer.c
+ libweston/output-capture.c
+ libweston/output-capture.h
+ libweston/perfetto/annotations.h
+ libweston/perfetto/u_atomic.h
+ libweston/perfetto/u_perfetto.h
+ libweston/pixel-formats.c
+ libweston/pixel-formats.h
+ libweston/pixman-renderer.c
+ libweston/pixman-renderer.h
+ libweston/plugin-registry.c
+ libweston/renderer-borders.c
+ libweston/renderer-borders.h
+ libweston/renderer-gl/gl-renderer.h
+ libweston/renderer-gl/meson.build
+ libweston/renderer-vulkan/meson.build
+ libweston/renderer-vulkan/vulkan-renderer.h
+ libweston/shell-utils/*
+ libweston/surface-state.c
+ libweston/timeline.c
+ libweston/timeline.h
+ libweston/touch-calibration.c
+ libweston/weston-direct-display.c
+ libweston/weston-log-file.c
+ libweston/weston-log-flight-rec.c
+ libweston/weston-log-internal.h
+ libweston/weston-log-wayland.c
+ libweston/weston-log.c
+ libweston/weston-trace.h
+ lua-shell/meson.build
+ man/meson.build
+ man/weston-bindings.man
+ man/weston-debug.man
+ man/weston.ini.man
+ man/weston.man
+ meson.build
+ meson_options.txt
+ pam/meson.build
+ pipewire/meson.build
+ protocol/ivi-application.xml
+ protocol/meson.build
+ protocol/text-cursor-position.xml
+ protocol/weston-content-protection.xml
+ protocol/weston-debug.xml
+ protocol/weston-desktop-shell.xml
+ protocol/weston-direct-display.xml
+ protocol/weston-output-capture.xml
+ protocol/weston-touch-calibration.xml
+ remoting/meson.build
+ shared/cairo-util.c
+ shared/cairo-util.h
+ shared/config-parser.c
+ shared/fd-util.h
+ shared/file-util.c
+ shared/file-util.h
+ shared/frame.c
+ shared/hash.c
+ shared/hash.h
+ shared/helpers.h
+ shared/image-loader.c
+ shared/image-loader.h
+ shared/matrix.c
+ shared/meson.build
+ shared/option-parser.c
+ shared/os-compatibility.c
+ shared/os-compatibility.h
+ shared/platform.h
+ shared/process-util.c
+ shared/process-util.h
+ shared/string-helpers.h
+ shared/timespec-util.h
+ shared/weston-assert.h
+ shared/weston-drm-fourcc.h
+ shared/weston-egl-ext.h
+ shared/xalloc.h
+ subprojects/aml.wrap
+ subprojects/display-info.wrap
+ subprojects/neatvnc.wrap
+ subprojects/perfetto.wrap
+ weston.ini.in
+ xwayland/meson.build
+ xwayland/xwayland-internal-interface.h
+
+Files: *
+Copyright: 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2010-2011 Benjamin Franzke
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+License: MIT
+
+Files: debian/*
+Copyright: 2026 The Blueberry Pie OS Authors
+License: BSD-2-Clause
+
+Files: debian/src/clients/desktop-entry.h
+ debian/src/clients/pie/pie-iosurface-client.c
+ debian/src/clients/pie/pie-iosurface-client.h
+ debian/src/libweston/iosurface-buffer.c
+ debian/src/libweston/iosurface-buffer.h
+Copyright: 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/src/include/drm-uapi/drm.h
+Copyright: 1999 Precision Insight, Inc., Cedar Park, Texas.
+ 2000 VA Linux Systems, Inc., Sunnyvale, California.
+License: MIT-VA-Linux
+
+Files: debian/src/include/drm-uapi/drm_fourcc.h
+Copyright: 2011 Intel Corporation
+License: MIT-VA-Linux
+
+Files: debian/src/include/drm-uapi/drm_mode.h
+Copyright: 2007 Dave Airlie <airlied@linux.ie>
+ 2007 Jakob Bornecrantz <wallbraker@gmail.com>
+ 2008 Red Hat Inc.
+ 2007-2008 Tungsten Graphics, Inc., Cedar Park, TX., USA
+ 2007-2008 Intel Corporation
+License: Expat
+
+Files: clients/desktop-shell.c
+Copyright: 2011 Kristian Høgsberg
+ 2011 Collabora, Ltd.
+License: MIT
+
+Files: clients/keyboard.c
+ frontend/text-backend.c
+Copyright: 2012 Openismus GmbH
+ 2012 Intel Corporation
+License: MIT
+
+Files: clients/simple-damage.c
+Copyright: 2014 Jason Ekstrand
+ 2011 Benjamin Franzke
+ 2010 Intel Corporation
+License: MIT
+
+Files: clients/simple-shm.c
+Copyright: 2011 Benjamin Franzke
+ 2010 Intel Corporation
+License: MIT
+
+Files: clients/simple-vulkan.c
+Copyright: 2025 Erico Nunes
+ 2011 Benjamin Franzke
+ 2012 Arvin Schnell <arvin.schnell@gmail.com>
+ 2012 Rob Clark <rob@ti.com>
+ 2015 Intel Corporation
+License: MIT
+
+Files: clients/terminal.c
+ clients/window.h
+ include/libweston/config-parser.h
+ shared/cairo-util.h
+Copyright: 2008 Kristian Høgsberg
+License: MIT
+
+Files: clients/weston-debug.c
+ libweston/weston-log.c
+Copyright: 2017 Pekka Paalanen <pq@iki.fi>
+ 2018 Zodiac Inflight Innovations
+License: MIT
+
+Files: clients/window.c
+Copyright: 2008 Kristian Høgsberg
+ 2012-2013 Collabora, Ltd.
+License: MIT
+
+Files: data/wayland.svg
+Copyright: 2010 Kristian Høgsberg
+License: MIT
+
+Files: desktop-shell/input-panel.c
+ desktop-shell/shell.c
+ desktop-shell/shell.h
+Copyright: 2010-2012 Intel Corporation
+ 2011-2012 Collabora, Ltd.
+ 2013 Raspberry Pi Foundation
+License: MIT
+
+Files: frontend/config-helpers.c
+ frontend/weston-private.h
+ libweston/output-capture.c
+ libweston/output-capture.h
+ libweston/renderer-borders.h
+ shared/process-util.c
+ shared/process-util.h
+ shared/weston-assert.h
+Copyright: 2022 Collabora, Ltd.
+License: MIT
+
+Files: frontend/executable.c
+ libweston/weston-direct-display.c
+Copyright: 2019 Collabora, Ltd.
+License: MIT
+
+Files: frontend/main.c
+Copyright: 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2022-2025 Collabora, Ltd.
+ 2010-2011 Benjamin Franzke
+ 2013 Jason Ekstrand
+ 2017, 2018 General Electric Company
+License: MIT
+
+Files: frontend/weston-screenshooter.c
+Copyright: 2008-2011 Kristian Høgsberg
+ 2022 Collabora, Ltd.
+License: MIT
+
+Files: frontend/weston.h
+ include/libweston/xwayland-api.h
+Copyright: 2016 Giulio Camuffo
+License: MIT
+
+Files: include/libweston/backend-drm.h
+Copyright: 2008-2011 Kristian Høgsberg
+ 2011 Intel Corporation
+ 2015 Giulio Camuffo
+License: MIT
+
+Files: include/libweston/backend-headless.h
+ include/libweston/backend-rdp.h
+ include/libweston/backend-wayland.h
+ include/libweston/backend-x11.h
+Copyright: 2016 Benoit Gschwind
+License: MIT
+
+Files: include/libweston/backend-pipewire.h
+Copyright: 2021-2023 Philipp Zabel <p.zabel@pengutronix.de>
+License: MIT
+
+Files: include/libweston/backend-vnc.h
+Copyright: 2019 Stefan Agner <stefan@agner.ch>
+License: MIT
+
+Files: include/libweston/colorimetry.h
+Copyright: 2008-2011 Kristian Høgsberg
+ 2012-2025 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+License: MIT
+
+Files: include/libweston/desktop.h
+ libweston/desktop/client.c
+ libweston/desktop/internal.h
+ libweston/desktop/libweston-desktop.c
+ libweston/desktop/surface.c
+ xwayland/xwayland-internal-interface.h
+Copyright: 2016 Morgane "Sardem FF7" Glidic
+License: MIT
+
+Files: include/libweston/libweston.h
+Copyright: 2008-2011 Kristian Høgsberg
+ 2012, 2017, 2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+License: MIT
+
+Files: include/libweston/linalg-3.h
+ include/libweston/linalg-4.h
+ include/libweston/linalg-types.h
+ include/libweston/linalg.h
+ libweston/color-representation.c
+ libweston/color-representation.h
+ libweston/commit-timing.c
+ libweston/commit-timing.h
+ libweston/fifo.c
+ libweston/fifo.h
+Copyright: 2025 Collabora, Ltd.
+License: MIT
+
+Files: include/libweston/matrix.h
+Copyright: 2008-2011 Kristian Høgsberg
+ 2012 Collabora, Ltd.
+License: MIT
+
+Files: include/libweston/pipewire-plugin.h
+Copyright: 2019 Pengutronix, Michael Olbrich <m.olbrich@pengutronix.de>
+License: MIT
+
+Files: include/libweston/plugin-registry.h
+ libweston/plugin-registry.c
+Copyright: 2016 DENSO CORPORATION
+License: MIT
+
+Files: include/libweston/remoting-plugin.h
+Copyright: 2018 Renesas Electronics Corp.
+License: MIT
+
+Files: include/libweston/shell-utils.h
+Copyright: 2021, 2022 Collabora, Ltd.
+License: MIT
+
+Files: debian/build/obj/include/libweston/version.h
+ include/libweston/version.h.in
+ shared/image-loader.h
+Copyright: 2013 Intel Corporation
+License: MIT
+
+Files: include/libweston/weston-log.h
+Copyright: 2017 Pekka Paalanen <pq@iki.fi>
+License: MIT
+
+Files: include/libweston/windowed-output-api.h
+Copyright: 2016 Armin Krezović
+License: MIT
+
+Files: include/libweston/zalloc.h
+Copyright: 2013 Red Hat, Inc.
+License: MIT
+
+Files: kiosk-shell/kiosk-shell-grab.c
+ kiosk-shell/kiosk-shell.c
+Copyright: 2010-2012 Intel Corporation
+ 2013 Raspberry Pi Foundation
+ 2011-2012, 2020 Collabora, Ltd.
+License: MIT
+
+Files: kiosk-shell/kiosk-shell-grab.h
+ kiosk-shell/kiosk-shell.h
+Copyright: 2020 Collabora, Ltd.
+License: MIT
+
+Files: libweston/alpha-modifier.c
+ libweston/alpha-modifier.h
+ libweston/perfetto/annotations.h
+Copyright: 2026 Amazon.com, Inc. or its affiliates
+License: MIT
+
+Files: libweston/animation.c
+ shared/config-parser.c
+Copyright: 2011 Intel Corporation
+License: MIT
+
+Files: libweston/auth.c
+Copyright: 2022 Philipp Zabel
+License: MIT
+
+Files: libweston/backend-drm/drm-kms-enums.h
+Copyright: 2008-2011 Kristian Høgsberg
+ 2011 Intel Corporation
+ 2017, 2018 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+ 2018 DisplayLink (UK) Ltd.
+License: MIT
+
+Files: libweston/backend-headless/headless.c
+ libweston/renderer-borders.c
+Copyright: 2010-2011 Benjamin Franzke
+ 2012 Intel Corporation
+ 2013 Jason Ekstrand
+ 2022 Collabora, Ltd.
+License: MIT
+
+Files: libweston/backend.h
+Copyright: 2008-2011 Kristian Høgsberg
+ 2017, 2018 General Electric Company
+ 2012, 2017-2019 Collabora, Ltd.
+License: MIT
+
+Files: libweston/bindings.c
+Copyright: 2011-2012 Intel Corporation
+License: MIT
+
+Files: libweston/clipboard.c
+ libweston/noop-renderer.c
+Copyright: 2012 Intel Corporation
+License: MIT
+
+Files: libweston/color-management.c
+Copyright: 2023, 2026 Collabora, Ltd.
+License: MIT
+
+Files: libweston/color-management.h
+ libweston/color-properties.c
+ libweston/color-properties.h
+ libweston/id-number-allocator.h
+Copyright: 2023 Collabora, Ltd.
+License: MIT
+
+Files: libweston/color-noop.c
+ libweston/drm-formats.c
+Copyright: 2021 Collabora, Ltd.
+License: MIT
+
+Files: libweston/color-operations.c
+ libweston/color-operations.h
+Copyright: 2025-2026 Collabora, Ltd.
+License: MIT
+
+Files: libweston/color-profile-param-builder.c
+ libweston/id-number-allocator.c
+Copyright: 2024 Collabora, Ltd.
+License: MIT
+
+Files: libweston/color.c
+Copyright: 2019 Sebastian Wick
+ 2021-2025 Collabora, Ltd.
+License: MIT
+
+Files: libweston/color.h
+Copyright: 2021 Collabora, Ltd.
+ 2021 Advanced Micro Devices, Inc.
+License: MIT
+
+Files: libweston/compositor.c
+ libweston/surface-state.c
+Copyright: 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+License: MIT
+
+Files: libweston/content-protection.c
+Copyright: 2019 Intel Corporation
+License: MIT
+
+Files: libweston/data-device.c
+Copyright: 2011 Kristian Høgsberg
+License: MIT
+
+Files: libweston/desktop/seat.c
+ libweston/desktop/xdg-shell.c
+ libweston/desktop/xwayland.c
+Copyright: 2010-2012 Intel Corporation
+ 2011-2012 Collabora, Ltd.
+ 2013 Raspberry Pi Foundation
+ 2016 Morgane "Sardem FF7" Glidic
+License: MIT
+
+Files: libweston/input.c
+Copyright: 2013 Intel Corporation
+ 2017-2018 Collabora, Ltd.
+ 2017-2018 General Electric Company
+License: MIT
+
+Files: libweston/launcher-impl.h
+Copyright: 2015 Jasper St. Pierre
+License: MIT
+
+Files: libweston/launcher-libseat.c
+Copyright: 2020 Kenny Levinsen
+License: MIT
+
+Files: libweston/launcher-util.c
+Copyright: 2012 Benjamin Franzke
+ 2013 Intel Corporation
+License: MIT
+
+Files: libweston/launcher-util.h
+Copyright: 2012 Benjamin Franzke
+License: MIT
+
+Files: libweston/libinput-device.c
+Copyright: 2010 Intel Corporation
+ 2013 Jonas Ådahl
+ 2017-2018 Collabora, Ltd.
+ 2017-2018 General Electric Company
+License: MIT
+
+Files: libweston/libinput-device.h
+Copyright: 2011, 2012 Intel Corporation
+License: MIT
+
+Files: libweston/libinput-seat.c
+ libweston/libinput-seat.h
+Copyright: 2013 Intel Corporation
+ 2013 Jonas Ådahl
+License: MIT
+
+Files: libweston/libweston-internal.h
+Copyright: 2008-2011 Kristian Høgsberg
+ 2017, 2018 General Electric Company
+ 2012, 2017-2019, 2021 Collabora, Ltd.
+License: MIT
+
+Files: libweston/linux-dmabuf.c
+ libweston/linux-dmabuf.h
+Copyright: 2014, 2015 Collabora, Ltd.
+License: MIT
+
+Files: libweston/linux-explicit-synchronization.c
+ libweston/linux-explicit-synchronization.h
+ shared/fd-util.h
+Copyright: 2018 Collabora, Ltd.
+License: MIT
+
+Files: libweston/linux-sync-file.c
+ libweston/linux-sync-file.h
+Copyright: 2018 Collabora, Ltd
+License: MIT
+
+Files: libweston/log.c
+Copyright: 2012 Martin Minarik
+License: MIT
+
+Files: libweston/perfetto/u_perfetto.h
+Copyright: 2021 Google, Inc.
+License: MIT
+
+Files: libweston/pixel-formats.c
+ libweston/pixel-formats.h
+Copyright: 2016, 2019 Collabora, Ltd.
+ 2018 DisplayLink (UK) Ltd.
+License: MIT
+
+Files: libweston/pixman-renderer.c
+Copyright: 2012 Intel Corporation
+ 2013 Vasily Khoruzhick <anarsoul@gmail.com>
+ 2015 Collabora, Ltd.
+License: MIT
+
+Files: libweston/pixman-renderer.h
+Copyright: 2013 Vasily Khoruzhick <anarsoul@gmail.com>
+License: MIT
+
+Files: libweston/renderer-gl/gl-renderer.h
+Copyright: 2012 John Kåre Alsaker
+License: MIT
+
+Files: libweston/renderer-vulkan/vulkan-renderer.h
+Copyright: 2025 Erico Nunes
+ 2012 John Kåre Alsaker
+License: MIT
+
+Files: libweston/shell-utils/shell-utils.c
+Copyright: 2010-2012 Intel Corporation
+ 2013 Raspberry Pi Foundation
+ 2011-2012, 2021 Collabora, Ltd.
+License: MIT
+
+Files: libweston/timeline.c
+ libweston/timeline.h
+Copyright: 2014 Pekka Paalanen <pq@iki.fi>
+ 2014, 2019 Collabora, Ltd.
+License: MIT
+
+Files: debian/build/obj/protocol/weston-touch-calibration-protocol.c
+ debian/build/obj/protocol/weston-touch-calibration-server-protocol.h
+ libweston/touch-calibration.c
+ protocol/weston-touch-calibration.xml
+Copyright: 2017-2018 Collabora, Ltd.
+ 2017-2018 General Electric Company
+License: MIT
+
+Files: debian/build/obj/protocol/weston-direct-display-protocol.c
+ debian/build/obj/protocol/weston-direct-display-server-protocol.h
+ libweston/weston-log-file.c
+ libweston/weston-log-flight-rec.c
+ protocol/weston-direct-display.xml
+Copyright: 2019 Collabora Ltd.
+License: MIT
+
+Files: libweston/weston-log-internal.h
+ libweston/weston-log-wayland.c
+Copyright: 2019 Collabora Ltd
+License: MIT
+
+Files: debian/build/obj/protocol/ivi-application-client-protocol.h
+ debian/build/obj/protocol/ivi-application-protocol.c
+ protocol/ivi-application.xml
+Copyright: 2013 DENSO CORPORATION
+ 2013 BMW Car IT GmbH
+License: MIT
+
+Files: debian/build/obj/protocol/weston-content-protection-protocol.c
+ debian/build/obj/protocol/weston-content-protection-server-protocol.h
+ protocol/weston-content-protection.xml
+Copyright: 2016 The Chromium Authors.
+ 2018-2019 Collabora, Ltd.
+ 2018-2019 Intel Corporation.
+License: MIT
+
+Files: debian/build/obj/protocol/weston-debug-client-protocol.h
+ debian/build/obj/protocol/weston-debug-protocol.c
+ debian/build/obj/protocol/weston-debug-server-protocol.h
+ protocol/weston-debug.xml
+Copyright: 2017 Pekka Paalanen pq@iki.fi
+ 2018 Zodiac Inflight Innovations
+License: MIT
+
+Files: debian/build/obj/protocol/weston-output-capture-protocol.c
+ debian/build/obj/protocol/weston-output-capture-server-protocol.h
+ protocol/weston-output-capture.xml
+Copyright: 2020, 2022 Collabora, Ltd.
+License: MIT
+
+Files: shared/cairo-util.c
+Copyright: 2008 Kristian Høgsberg
+ 2012 Intel Corporation
+License: MIT
+
+Files: shared/file-util.c
+ shared/file-util.h
+ shared/platform.h
+Copyright: 2015 Collabora, Ltd.
+License: MIT
+
+Files: shared/frame.c
+Copyright: 2008 Kristian Høgsberg
+ 2012-2013 Collabora, Ltd.
+ 2013 Jason Ekstrand
+License: MIT
+
+Files: shared/image-loader.c
+Copyright: 2008-2012 Kristian Høgsberg
+ 2012 Intel Corporation
+License: MIT
+
+Files: shared/matrix.c
+Copyright: 2011 Intel Corporation
+ 2012 Collabora, Ltd.
+License: MIT
+
+Files: shared/option-parser.c
+Copyright: 2012 Kristian Høgsberg
+ 2025 Collabora, Ltd.
+License: MIT
+
+Files: shared/os-compatibility.c
+ shared/os-compatibility.h
+Copyright: 2012 Collabora, Ltd.
+License: MIT
+
+Files: shared/string-helpers.h
+Copyright: 2016 Samsung Electronics Co., Ltd
+License: MIT
+
+Files: shared/timespec-util.h
+Copyright: 2014-2015 Collabora, Ltd.
+License: MIT
+
+Files: shared/weston-drm-fourcc.h
+Copyright: 2012 Intel Corporation
+ 2015, 2019 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+License: MIT
+
+Files: shared/weston-egl-ext.h
+Copyright: 2008 Tungsten Graphics, Inc., Cedar Park, Texas.
+License: MIT
+
+Files: shared/xalloc.h
+Copyright: 2008 Kristian Høgsberg
+ 2022 Collabora, Ltd.
+License: MIT
+
+Files: shared/hash.c
+ shared/hash.h
+Copyright: 2009 Intel Corporation
+ 1988-2004 Keith Packard and Bart Massey.
+License: MIT-No-Advertising
+
+Files: libweston/weston-trace.h
+Copyright: 2022 Google LLC
+License: Expat
+
+Files: shared/helpers.h
+Copyright: 2015 Samsung Electronics Co., Ltd
+License: Expat
+
+Files: data/background.png
+ data/fullscreen.png
+ data/home.png
+ data/icon_ivi_clickdot.png
+ data/icon_ivi_flower.png
+ data/icon_ivi_simple-egl-vertical.png
+ data/icon_ivi_simple-egl.png
+ data/icon_ivi_simple-shm.png
+ data/icon_ivi_smoke.png
+ data/panel.png
+ data/random.png
+ data/sidebyside.png
+ data/tiling.png
+Copyright: 2013 DENSO CORPORATION
+License: HPND-sell-variant
+
+Files: data/icon_editor.png
+ data/icon_flower.png
+ data/icon_terminal.png
+Copyright: 2016 Samsung Electronics Co., Ltd
+License: MIT or CC-BY-SA-3.0-US
+
+Files: debian/build/obj/config.h
+ debian/build/obj/man/weston.1
+ debian/patches/0001-darwin-modules.patch
+ debian/patches/0013-optional-sources.patch
+ debian/patches/0014-data-icons.patch
+Copyright: 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2010-2011 Benjamin Franzke
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0002-darwin-events.patch
+Copyright: 2008 Kristian Høgsberg
+ 2012-2013 Collabora, Ltd.
+ 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2022-2025 Collabora, Ltd.
+ 2010-2011 Benjamin Franzke
+ 2013 Jason Ekstrand
+ 2017, 2018 General Electric Company
+ 2012, 2017-2019 Collabora, Ltd.
+ 2012 Intel Corporation
+ 2012-2018, 2021 Collabora, Ltd.
+ 2017 Pekka Paalanen <pq@iki.fi>
+ 2018 Zodiac Inflight Innovations
+ 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2012 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0003-format-modifiers.patch
+Copyright: 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2010-2011 Benjamin Franzke
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2016, 2019 Collabora, Ltd.
+ 2018 DisplayLink (UK) Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0004-iosurface.patch
+Copyright: 2008-2011 Kristian Høgsberg
+ 2012, 2017, 2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+ 2010-2011 Intel Corporation
+ 2012-2018, 2021 Collabora, Ltd.
+ 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2010-2011 Benjamin Franzke
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0005-pixman-iosurface.patch
+Copyright: 2012 Intel Corporation
+ 2013 Vasily Khoruzhick <anarsoul@gmail.com>
+ 2015 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0006-display-hooks.patch
+Copyright: 2022 Collabora, Ltd.
+ 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2022-2025 Collabora, Ltd.
+ 2010-2011 Benjamin Franzke
+ 2013 Jason Ekstrand
+ 2017, 2018 General Electric Company
+ 2012, 2017, 2018, 2021 Collabora, Ltd.
+ 2012 Intel Corporation
+ 2012-2018, 2021 Collabora, Ltd.
+ 2012, 2017-2019, 2021 Collabora, Ltd.
+ 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0007-input-hooks.patch
+Copyright: 2008-2011 Kristian Høgsberg
+ 2012, 2017, 2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+ 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2010-2011 Benjamin Franzke
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2013 Intel Corporation
+ 2017-2018 Collabora, Ltd.
+ 2017-2018 General Electric Company
+ 2020 Kenny Levinsen
+ 2012, 2017-2019, 2021 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0008-desktop-outputs.patch
+Copyright: 2010-2012 Intel Corporation
+ 2011-2012 Collabora, Ltd.
+ 2013 Raspberry Pi Foundation
+ 2011 Intel Corporation
+ 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+ 2012, 2017-2019, 2021 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0009-desktop-switcher.patch
+Copyright: 2010-2012 Intel Corporation
+ 2011-2012 Collabora, Ltd.
+ 2013 Raspberry Pi Foundation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0010-panel-launchers.patch
+Copyright: 2011 Kristian Høgsberg
+ 2011 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0011-clients.patch
+Copyright: 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2010-2011 Benjamin Franzke
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2025 Erico Nunes
+ 2011 Benjamin Franzke
+ 2012 Arvin Schnell <arvin.schnell@gmail.com>
+ 2012 Rob Clark <rob@ti.com>
+ 2015 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0012-output-enter.patch
+Copyright: 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/build/obj/protocol/text-cursor-position-client-protocol.h
+ debian/build/obj/protocol/text-cursor-position-protocol.c
+ debian/build/obj/protocol/text-cursor-position-server-protocol.h
+ debian/build/obj/protocol/weston-desktop-shell-client-protocol.h
+ debian/build/obj/protocol/weston-desktop-shell-protocol.c
+ debian/build/obj/protocol/weston-desktop-shell-server-protocol.h
+ debian/build/obj/man/weston-bindings.7
+ debian/build/obj/man/weston-debug.1
+ debian/build/obj/man/weston.ini.5
+ debian/build/obj/git-version.h
+ debian/build/obj/clients/simple_vulkan_fragment_shader.spv.h
+ debian/build/obj/clients/simple_vulkan_vertex_shader.spv.h
+ debian/build/obj/meson-private/libweston-16.pc
+ debian/build/obj/meson-private/libweston-16-protocols.pc
+ debian/build/obj/meson-private/weston.pc
+Copyright: 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2010-2011 Benjamin Franzke
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+License: MIT
+
+License: BSD-2-Clause
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are
+ met:
+ .
+ 1. Redistributions of source code must retain the above copyright
+ notice, this list of conditions and the following disclaimer.
+ .
+ 2. Redistributions in binary form must reproduce the above copyright
+ notice, this list of conditions and the following disclaimer in the
+ documentation and/or other materials provided with the distribution.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+ IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+ TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+ PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+ TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+License: CC-BY-SA-3.0-US
+ Creative Commons Legal Code
+ ===========================
+ .
+ Attribution-ShareAlike 3.0 United States
+ ----------------------------------------
+ .
+   CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
+   LEGAL SERVICES. DISTRIBUTION OF THIS LICENSE DOES NOT CREATE AN
+   ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
+   INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
+   REGARDING THE INFORMATION PROVIDED, AND DISCLAIMS LIABILITY FOR
+   DAMAGES RESULTING FROM ITS USE.
+ .
+ License
+ .
+ THE WORK (AS DEFINED BELOW) IS PROVIDED UNDER THE TERMS OF THIS CREATIVE
+ COMMONS PUBLIC LICENSE ("CCPL" OR "LICENSE"). THE WORK IS PROTECTED BY
+ COPYRIGHT AND/OR OTHER APPLICABLE LAW. ANY USE OF THE WORK OTHER THAN AS
+ AUTHORIZED UNDER THIS LICENSE OR COPYRIGHT LAW IS PROHIBITED.
+ .
+ BY EXERCISING ANY RIGHTS TO THE WORK PROVIDED HERE, YOU ACCEPT AND AGREE
+ TO BE BOUND BY THE TERMS OF THIS LICENSE. TO THE EXTENT THIS LICENSE MAY
+ BE CONSIDERED TO BE A CONTRACT, THE LICENSOR GRANTS YOU THE RIGHTS
+ CONTAINED HERE IN CONSIDERATION OF YOUR ACCEPTANCE OF SUCH TERMS AND
+ CONDITIONS.
+ .
+ 1. Definitions
+ .
+ 1.  "Collective Work" means a work, such as a periodical issue,
+     anthology or encyclopedia, in which the Work in its entirety in
+     unmodified form, along with one or more other contributions,
+     constituting separate and independent works in themselves, are
+     assembled into a collective whole. A work that constitutes a
+     Collective Work will not be considered a Derivative Work (as defined
+     below) for the purposes of this License.
+ 2.  "Creative Commons Compatible License" means a license that is listed
+     at http://creativecommons.org/compatiblelicenses that has been
+     approved by Creative Commons as being essentially equivalent to this
+     License, including, at a minimum, because that license: (i) contains
+     terms that have the same purpose, meaning and effect as the License
+     Elements of this License; and, (ii) explicitly permits the
+     relicensing of derivatives of works made available under that
+     license under this License or either a Creative Commons unported
+     license or a Creative Commons jurisdiction license with the same
+     License Elements as this License.
+ 3.  "Derivative Work" means a work based upon the Work or upon the Work
+     and other pre-existing works, such as a translation, musical
+     arrangement, dramatization, fictionalization, motion picture
+     version, sound recording, art reproduction, abridgment,
+     condensation, or any other form in which the Work may be recast,
+     transformed, or adapted, except that a work that constitutes a
+     Collective Work will not be considered a Derivative Work for the
+     purpose of this License. For the avoidance of doubt, where the Work
+     is a musical composition or sound recording, the synchronization of
+     the Work in timed-relation with a moving image ("synching") will be
+     considered a Derivative Work for the purpose of this License.
+ 4.  "License Elements" means the following high-level license attributes
+     as selected by Licensor and indicated in the title of this License:
+     Attribution, ShareAlike.
+ 5.  "Licensor" means the individual, individuals, entity or entities
+     that offers the Work under the terms of this License.
+ 6.  "Original Author" means the individual, individuals, entity or
+     entities who created the Work.
+ 7.  "Work" means the copyrightable work of authorship offered under the
+     terms of this License.
+ 8.  "You" means an individual or entity exercising rights under this
+     License who has not previously violated the terms of this License
+     with respect to the Work, or who has received express permission
+     from the Licensor to exercise rights under this License despite a
+     previous violation.
+ .
+ 2. Fair Use Rights. Nothing in this license is intended to reduce,
+ limit, or restrict any rights arising from fair use, first sale or other
+ limitations on the exclusive rights of the copyright owner under
+ copyright law or other applicable laws.
+ .
+ 3. License Grant. Subject to the terms and conditions of this License,
+ Licensor hereby grants You a worldwide, royalty-free, non-exclusive,
+ perpetual (for the duration of the applicable copyright) license to
+ exercise the rights in the Work as stated below:
+ .
+ 1.  to reproduce the Work, to incorporate the Work into one or more
+     Collective Works, and to reproduce the Work as incorporated in the
+     Collective Works;
+ 2.  to create and reproduce Derivative Works provided that any such
+     Derivative Work, including any translation in any medium, takes
+     reasonable steps to clearly label, demarcate or otherwise identify
+     that changes were made to the original Work. For example, a
+     translation could be marked "The original work was translated from
+     English to Spanish," or a modification could indicate "The original
+     work has been modified.";
+ 3.  to distribute copies or phonorecords of, display publicly, perform
+     publicly, and perform publicly by means of a digital audio
+     transmission the Work including as incorporated in Collective Works;
+ 4.  to distribute copies or phonorecords of, display publicly, perform
+     publicly, and perform publicly by means of a digital audio
+     transmission Derivative Works.
+ 5.  For the avoidance of doubt, where the Work is a musical composition:
+ .
+     1.  Performance Royalties Under Blanket Licenses. Licensor waives
+         the exclusive right to collect, whether individually or, in the
+         event that Licensor is a member of a performance rights society
+         (e.g. ASCAP, BMI, SESAC), via that society, royalties for the
+         public performance or public digital performance (e.g. webcast)
+         of the Work.
+     2.  Mechanical Rights and Statutory Royalties. Licensor waives the
+         exclusive right to collect, whether individually or via a music
+         rights agency or designated agent (e.g. Harry Fox Agency),
+         royalties for any phonorecord You create from the Work ("cover
+         version") and distribute, subject to the compulsory license
+         created by 17 USC Section 115 of the US Copyright Act (or the
+         equivalent in other jurisdictions).
+ .
+ 6.  Webcasting Rights and Statutory Royalties. For the avoidance of
+     doubt, where the Work is a sound recording, Licensor waives the
+     exclusive right to collect, whether individually or via a
+     performance-rights society (e.g. SoundExchange), royalties for the
+     public digital performance (e.g. webcast) of the Work, subject to
+     the compulsory license created by 17 USC Section 114 of the US
+     Copyright Act (or the equivalent in other jurisdictions).
+ .
+ The above rights may be exercised in all media and formats whether now
+ known or hereafter devised. The above rights include the right to make
+ such modifications as are technically necessary to exercise the rights
+ in other media and formats. All rights not expressly granted by Licensor
+ are hereby reserved.
+ .
+ 4. Restrictions. The license granted in Section 3 above is expressly
+ made subject to and limited by the following restrictions:
+ .
+ 1.  You may distribute, publicly display, publicly perform, or publicly
+     digitally perform the Work only under the terms of this License, and
+     You must include a copy of, or the Uniform Resource Identifier for,
+     this License with every copy or phonorecord of the Work You
+     distribute, publicly display, publicly perform, or publicly
+     digitally perform. You may not offer or impose any terms on the Work
+     that restrict the terms of this License or the ability of a
+     recipient of the Work to exercise of the rights granted to that
+     recipient under the terms of the License. You may not sublicense the
+     Work. You must keep intact all notices that refer to this License
+     and to the disclaimer of warranties. When You distribute, publicly
+     display, publicly perform, or publicly digitally perform the Work,
+     You may not impose any technological measures on the Work that
+     restrict the ability of a recipient of the Work from You to exercise
+     of the rights granted to that recipient under the terms of the
+     License. This Section 4(a) applies to the Work as incorporated in a
+     Collective Work, but this does not require the Collective Work apart
+     from the Work itself to be made subject to the terms of this
+     License. If You create a Collective Work, upon notice from any
+     Licensor You must, to the extent practicable, remove from the
+     Collective Work any credit as required by Section 4(c), as
+     requested. If You create a Derivative Work, upon notice from any
+     Licensor You must, to the extent practicable, remove from the
+     Derivative Work any credit as required by Section 4(c), as
+     requested.
+ 2.  You may distribute, publicly display, publicly perform, or publicly
+     digitally perform a Derivative Work only under: (i) the terms of
+     this License; (ii) a later version of this License with the same
+     License Elements as this License; (iii) either the Creative Commons
+     (Unported) license or a Creative Commons jurisdiction license
+     (either this or a later license version) that contains the same
+     License Elements as this License (e.g. Attribution-ShareAlike 3.0
+     (Unported)); (iv) a Creative Commons Compatible License. If you
+     license the Derivative Work under one of the licenses mentioned in
+     (iv), you must comply with the terms of that license. If you license
+     the Derivative Work under the terms of any of the licenses mentioned
+     in (i), (ii) or (iii) (the "Applicable License"), you must comply
+     with the terms of the Applicable License generally and with the
+     following provisions: (I) You must include a copy of, or the Uniform
+     Resource Identifier for, the Applicable License with every copy or
+     phonorecord of each Derivative Work You distribute, publicly
+     display, publicly perform, or publicly digitally perform; (II) You
+     may not offer or impose any terms on the Derivative Works that
+     restrict the terms of the Applicable License or the ability of a
+     recipient of the Work to exercise the rights granted to that
+     recipient under the terms of the Applicable License; (III) You must
+     keep intact all notices that refer to the Applicable License and to
+     the disclaimer of warranties; and, (IV) when You distribute,
+     publicly display, publicly perform, or publicly digitally perform
+     the Work, You may not impose any technological measures on the
+     Derivative Work that restrict the ability of a recipient of the
+     Derivative Work from You to exercise the rights granted to that
+     recipient under the terms of the Applicable License. This Section
+     4(b) applies to the Derivative Work as incorporated in a Collective
+     Work, but this does not require the Collective Work apart from the
+     Derivative Work itself to be made subject to the terms of the
+     Applicable License.
+ 3.  If You distribute, publicly display, publicly perform, or publicly
+     digitally perform the Work (as defined in Section 1 above) or any
+     Derivative Works (as defined in Section 1 above) or Collective Works
+     (as defined in Section 1 above), You must, unless a request has been
+     made pursuant to Section 4(a), keep intact all copyright notices for
+     the Work and provide, reasonable to the medium or means You are
+     utilizing: (i) the name of the Original Author (or pseudonym, if
+     applicable) if supplied, and/or (ii) if the Original Author and/or
+     Licensor designate another party or parties (e.g. a sponsor
+     institute, publishing entity, journal) for attribution ("Attribution
+     Parties") in Licensor's copyright notice, terms of service or by
+     other reasonable means, the name of such party or parties; the title
+     of the Work if supplied; to the extent reasonably practicable, the
+     Uniform Resource Identifier, if any, that Licensor specifies to be
+     associated with the Work, unless such URI does not refer to the
+     copyright notice or licensing information for the Work; and,
+     consistent with Section 3(b) in the case of a Derivative Work, a
+     credit identifying the use of the Work in the Derivative Work (e.g.,
+     "French translation of the Work by Original Author," or "Screenplay
+     based on original Work by Original Author"). The credit required by
+     this Section 4(c) may be implemented in any reasonable manner;
+     provided, however, that in the case of a Derivative Work or
+     Collective Work, at a minimum such credit will appear, if a credit
+     for all contributing authors of the Derivative Work or Collective
+     Work appears, then as part of these credits and in a manner at least
+     as prominent as the credits for the other contributing authors. For
+     the avoidance of doubt, You may only use the credit required by this
+     Section for the purpose of attribution in the manner set out above
+     and, by exercising Your rights under this License, You may not
+     implicitly or explicitly assert or imply any connection with,
+     sponsorship or endorsement by the Original Author, Licensor and/or
+     Attribution Parties, as appropriate, of You or Your use of the Work,
+     without the separate, express prior written permission of the
+     Original Author, Licensor and/or Attribution Parties.
+ .
+ 5. Representations, Warranties and Disclaimer
+ .
+ UNLESS OTHERWISE MUTUALLY AGREED TO BY THE PARTIES IN WRITING, LICENSOR
+ OFFERS THE WORK AS-IS AND ONLY TO THE EXTENT OF ANY RIGHTS HELD IN THE
+ LICENSED WORK BY THE LICENSOR. THE LICENSOR MAKES NO REPRESENTATIONS OR
+ WARRANTIES OF ANY KIND CONCERNING THE WORK, EXPRESS, IMPLIED, STATUTORY
+ OR OTHERWISE, INCLUDING, WITHOUT LIMITATION, WARRANTIES OF TITLE,
+ MARKETABILITY, MERCHANTIBILITY, FITNESS FOR A PARTICULAR PURPOSE,
+ NONINFRINGEMENT, OR THE ABSENCE OF LATENT OR OTHER DEFECTS, ACCURACY, OR
+ THE PRESENCE OF ABSENCE OF ERRORS, WHETHER OR NOT DISCOVERABLE. SOME
+ JURISDICTIONS DO NOT ALLOW THE EXCLUSION OF IMPLIED WARRANTIES, SO SUCH
+ EXCLUSION MAY NOT APPLY TO YOU.
+ .
+ 6. Limitation on Liability. EXCEPT TO THE EXTENT REQUIRED BY APPLICABLE
+ LAW, IN NO EVENT WILL LICENSOR BE LIABLE TO YOU ON ANY LEGAL THEORY FOR
+ ANY SPECIAL, INCIDENTAL, CONSEQUENTIAL, PUNITIVE OR EXEMPLARY DAMAGES
+ ARISING OUT OF THIS LICENSE OR THE USE OF THE WORK, EVEN IF LICENSOR HAS
+ BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+ .
+ 7. Termination
+ .
+ 1.  This License and the rights granted hereunder will terminate
+     automatically upon any breach by You of the terms of this License.
+     Individuals or entities who have received Derivative Works or
+     Collective Works from You under this License, however, will not have
+     their licenses terminated provided such individuals or entities
+     remain in full compliance with those licenses. Sections 1, 2, 5, 6,
+     7, and 8 will survive any termination of this License.
+ 2.  Subject to the above terms and conditions, the license granted here
+     is perpetual (for the duration of the applicable copyright in the
+     Work). Notwithstanding the above, Licensor reserves the right to
+     release the Work under different license terms or to stop
+     distributing the Work at any time; provided, however that any such
+     election will not serve to withdraw this License (or any other
+     license that has been, or is required to be, granted under the terms
+     of this License), and this License will continue in full force and
+     effect unless terminated as stated above.
+ .
+ 8. Miscellaneous
+ .
+ 1.  Each time You distribute or publicly digitally perform the Work (as
+     defined in Section 1 above) or a Collective Work (as defined in
+     Section 1 above), the Licensor offers to the recipient a license to
+     the Work on the same terms and conditions as the license granted to
+     You under this License.
+ 2.  Each time You distribute or publicly digitally perform a Derivative
+     Work, Licensor offers to the recipient a license to the original
+     Work on the same terms and conditions as the license granted to You
+     under this License.
+ 3.  If any provision of this License is invalid or unenforceable under
+     applicable law, it shall not affect the validity or enforceability
+     of the remainder of the terms of this License, and without further
+     action by the parties to this agreement, such provision shall be
+     reformed to the minimum extent necessary to make such provision
+     valid and enforceable.
+ 4.  No term or provision of this License shall be deemed waived and no
+     breach consented to unless such waiver or consent shall be in
+     writing and signed by the party to be charged with such waiver or
+     consent.
+ 5.  This License constitutes the entire agreement between the parties
+     with respect to the Work licensed here. There are no understandings,
+     agreements or representations with respect to the Work not specified
+     here. Licensor shall not be bound by any additional provisions that
+     may appear in any communication from You. This License may not be
+     modified without the mutual written agreement of the Licensor and
+     You.
+ .
+   Creative Commons Notice
+ .
+   Creative Commons is not a party to this License, and makes no warranty
+   whatsoever in connection with the Work. Creative Commons will not be
+   liable to You or any party on any legal theory for any damages
+   whatsoever, including without limitation any general, special,
+   incidental or consequential damages arising in connection to this
+   license. Notwithstanding the foregoing two (2) sentences, if Creative
+   Commons has expressly identified itself as the Licensor hereunder, it
+   shall have all rights and obligations of Licensor.
+ .
+   Except for the limited purpose of indicating to the public that the
+   Work is licensed under the CCPL, Creative Commons does not authorize
+   the use by either party of the trademark "Creative Commons" or any
+   related trademark or logo of Creative Commons without the prior
+   written consent of Creative Commons. Any permitted use will be in
+   compliance with Creative Commons' then-current trademark usage
+   guidelines, as may be published on its website or otherwise made
+   available upon request from time to time. For the avoidance of doubt,
+   this trademark restriction does not form part of this License.
+ .
+   Creative Commons may be contacted at http://creativecommons.org/.
+
+License: Expat
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in
+ all copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ IN THE SOFTWARE.
+
+License: HPND-sell-variant
+ Permission to use, copy, modify, distribute, and sell following listed images
+ for any purpose is hereby granted without fee, provided
+ that the above copyright notice appear in all copies and that both that
+ copyright notice and this permission notice appear in supporting
+ documentation, and that the name of the copyright holders not be used in
+ advertising or publicity pertaining to distribution of the images
+ without specific, written prior permission.  The copyright holders make
+ no representations about the suitability of these images for any
+ purpose.  It is provided "as is" without express or implied warranty.
+
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+
+License: MIT-No-Advertising
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ IN THE SOFTWARE.
+ .
+ Except as contained in this notice, the names of the authors
+ or their institutions shall not be used in advertising or
+ otherwise to promote the sale, use or other dealings in this
+ Software without prior written authorization from the
+ authors.
+
+License: MIT-VA-Linux
+ Permission is hereby granted, free of charge, to any person obtaining a
+ copy of this software and associated documentation files (the "Software"),
+ to deal in the Software without restriction, including without limitation
+ the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ and/or sell copies of the Software, and to permit persons to whom the
+ Software is furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice (including the next
+ paragraph) shall be included in all copies or substantial portions of the
+ Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ VA LINUX SYSTEMS AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ OTHER DEALINGS IN THE SOFTWARE.

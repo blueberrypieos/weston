@@ -1,0 +1,105 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+# Usage: pie-session.postinst configure|abort-upgrade|abort-remove|abort-deconfigure
+set -eu
+label=com.blueberrypieos.weston
+plist=/System/Library/LaunchDaemons/$label.plist
+state=/var/db/pie-session
+query_job()
+{
+	jobs=$(launchctl list)
+	pid=$(printf '%s\n' "$jobs" | awk -v id="$label" '$3 == id { print $1 }')
+}
+wait_for_removal()
+{
+	tries=0
+	while [ -n "$pid" ]; do
+		if [ "$1" = probe ] && [ "$pid" != - ] && [ "$pid" != "$2" ]; then
+			return
+		fi
+		if { [ "$1" = restore ] || { [ "$1" = probe ] && [ "$pid" = "$2" ]; }; } &&
+			launchctl start "$label"; then
+			return
+		fi
+		tries=$((tries + 1))
+		[ "$tries" -le 10 ] || exit 1
+		sleep 1
+		query_job
+	done
+}
+case "${1:-}" in
+	configure) ;;
+	abort-upgrade|abort-remove|abort-deconfigure)
+		query_job
+		[ -f "$state/restore" ] || exit 1
+		restore=$(cat "$state/restore")
+		case "$restore" in
+			absent)
+				[ -z "$pid" ] || exit 1
+				exit 0
+				;;
+			registered|yes|running|stopped) ;;
+			*) exit 1 ;;
+		esac
+		;;
+	*) exit 0 ;;
+esac
+bundle=com.blueberrypieos.driver.PIEGfx
+loaded=$(kextstat -l)
+driver=$(printf '%s\n' "$loaded" | awk -v id="$bundle" '
+	{ for (i = 1; i <= NF; i++) if ($i == id) print id }')
+if [ -z "$driver" ]; then
+	echo 'pie-session: PIEGfx is not loaded. Load it and configure pie-session again, or reboot.' >&2
+	[ "$1" = configure ] || exit 1
+	exit 0
+fi
+if [ "$1" != configure ]; then
+	wait_for_removal restore
+	if [ -z "$pid" ]; then
+		launchctl load "$plist"
+	fi
+	query_job
+	[ -n "$pid" ] || exit 1
+	exit 0
+fi
+mkdir -p "$state"
+query_job
+changed=true
+result=0
+if [ -f "$state/plist" ] && old=$(cat "$state/plist" && echo .); then
+	current=$(cat "$plist" && echo .)
+	if [ "$old" = "$current" ]; then
+		changed=false
+	fi
+fi
+first=
+if [ -n "$pid" ] && [ "$pid" != - ] && [ "$changed" = false ]; then
+	first=$pid
+	wait_for_removal probe "$pid"
+fi
+if [ -n "$pid" ] && { [ "$pid" = - ] || [ "$changed" = true ] || [ "$pid" != "$first" ]; }; then
+	rm -f "$state/plist"
+	if ! launchctl unload "$plist"; then
+		query_job
+		wait_for_removal configure
+	fi
+	if ! launchctl load "$plist"; then
+		query_job
+		[ -z "$pid" ] || exit 1
+		launchctl load "$plist"
+		result=1
+	fi
+elif [ -z "$pid" ]; then
+	rm -f "$state/plist"
+	launchctl load "$plist"
+fi
+query_job
+[ -n "$pid" ] || exit 1
+cp "$plist" "$state/plist.new"
+mv "$state/plist.new" "$state/plist"
+rm -f "$state/restore"
+if [ "$result" = 1 ]; then
+	echo 'pie-session: restored the job after a failed reload. Configure pie-session again.' >&2
+fi
+exit "$result"

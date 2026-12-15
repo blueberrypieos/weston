@@ -1,0 +1,698 @@
+Description: Build the PIE backend and configure output retries and repaint timing
+ Register the backend and report presentation feedback.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/frontend/config-helpers.c
++++ b/frontend/config-helpers.c
+@@ -22,6 +22,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Register the PIE backend name. */
+ 
+ #include "config.h"
+ 
+@@ -39,6 +40,7 @@
+ 	char *long_name;
+ 	enum weston_compositor_backend backend;
+ } backend_name_map[] = {
++	{ "pie", "pie-backend.so", WESTON_BACKEND_PIE },
+ 	{ "drm", "drm-backend.so", WESTON_BACKEND_DRM },
+ 	{ "headless", "headless-backend.so", WESTON_BACKEND_HEADLESS },
+ 	{ "pipewire", "pipewire-backend.so", WESTON_BACKEND_PIPEWIRE },
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -63,6 +63,7 @@
+ #include "weston-private.h"
+ 
+ #include <libweston/backend-drm.h>
++#include <libweston/backend-pie.h>
+ #include <libweston/backend-headless.h>
+ #include <libweston/backend-pipewire.h>
+ #include <libweston/backend-rdp.h>
+@@ -1195,6 +1196,7 @@
+ 	struct xkb_rule_names xkb_names;
+ 	struct weston_config_section *s;
+ 	int repaint_msec;
++	char *buf = NULL;
+ 	bool color_management;
+ 	bool cal;
+ 	bool disable_input = false;
+@@ -1236,6 +1238,33 @@
+ 	weston_log("Output repaint window is %d ms maximum.\n",
+ 		   ec->repaint_msec);
+ 
++	weston_config_section_get_int(s, "repaint-window-planes", &repaint_msec,
++				      ec->repaint_msec_planes);
++	if (repaint_msec < 1 || repaint_msec > 1000) {
++		weston_log("Invalid repaint-window-planes value in config: %d\n",
++			   repaint_msec);
++	} else {
++		ec->repaint_msec_planes = repaint_msec;
++	}
++	weston_config_section_get_string(s, "pie-scanout", &buf, "auto");
++	if (strcmp(buf, "auto") == 0) {
++		ec->iosurface_scanout = WESTON_IOSURFACE_SCANOUT_AUTO;
++	} else if (strcmp(buf, "always") == 0) {
++		ec->iosurface_scanout = WESTON_IOSURFACE_SCANOUT_ALWAYS;
++	} else if (strcmp(buf, "never") == 0) {
++		ec->iosurface_scanout = WESTON_IOSURFACE_SCANOUT_NEVER;
++	} else {
++		weston_log("Invalid pie-scanout value in config: %s "
++			   "(auto, always or never)\n", buf);
++		ec->iosurface_scanout = WESTON_IOSURFACE_SCANOUT_AUTO;
++	}
++	free(buf);
++	weston_log("Output repaint window after a planes-only repaint is %d ms "
++		   "maximum; IOSurface scan-out: %s.\n", ec->repaint_msec_planes,
++		   ec->iosurface_scanout == WESTON_IOSURFACE_SCANOUT_NEVER ? "never" :
++		   ec->iosurface_scanout == WESTON_IOSURFACE_SCANOUT_ALWAYS ? "always" :
++		   "auto");
++
+ 	weston_config_section_get_uint(s, "placeholder-color",
+ 				       &ec->placeholder_color, 0x660000);
+ 
+@@ -1265,6 +1294,9 @@
+ {
+ 	char *backend = NULL;
+ 
++#if defined(__MACH__) && defined(BUILD_PIE_COMPOSITOR)
++	return strdup("pie");
++#endif
+ 	if (getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET"))
+ 		backend = strdup("wayland");
+ 	else if (getenv("DISPLAY"))
+@@ -2743,10 +2775,12 @@
+ 	}
+ 
+ 	if (weston_output_enable(output) < 0) {
+-		weston_log("Enabling output \"%s\" failed.\n",
+-			   weston_head_get_name(head));
++		if (backend_type != WESTON_BACKEND_PIE || !output->enable_retry) {
++			weston_log("Enabling output \"%s\" failed.\n",
++				   weston_head_get_name(head));
++			wet->init_failed = true;
++		}
+ 		weston_output_destroy(output);
+-		wet->init_failed = true;
+ 
+ 		return;
+ 	}
+@@ -4935,6 +4969,29 @@
+ 	return 0;
+ }
+ 
++static int
++pie_backend_output_configure(struct weston_output *output)
++{
++	weston_output_set_scale(output, 1);
++	weston_output_set_transform(output, WL_OUTPUT_TRANSFORM_NORMAL);
++	return 0;
++}
++
++static int
++load_pie_backend(struct weston_compositor *compositor,
++		 enum weston_renderer_type renderer)
++{
++	struct weston_pie_backend_config config = {
++		.base.struct_version = WESTON_PIE_BACKEND_CONFIG_VERSION,
++		.base.struct_size = sizeof(config),
++	};
++	if (renderer != WESTON_RENDERER_AUTO && renderer != WESTON_RENDERER_PIXMAN) {
++		weston_log("pie: select the pixman renderer\n");
++		return -1;
++	}
++	return wet_compositor_load_backend(compositor, WESTON_BACKEND_PIE,
++		&config.base, simple_heads_changed, pie_backend_output_configure) ? 0 : -1;
++}
+ 
+ static int
+ load_backend(struct weston_compositor *compositor, const char *name,
+@@ -4955,6 +5012,8 @@
+ 	}
+ 
+ 	switch (backend) {
++	case WESTON_BACKEND_PIE:
++		return load_pie_backend(compositor, renderer);
+ 	case WESTON_BACKEND_DRM:
+ 		return load_drm_backend(compositor, argc, argv, config,
+ 					renderer);
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -516,7 +516,12 @@
+ 	struct timespec frame_time; /* presentation timestamp */
+ 	uint32_t frame_flags; /* presentation flags */
+ 	uint64_t msc;        /* media stream counter */
++	uint32_t presentation_refresh_nsec;
++	bool presentation_refresh_valid;
++	bool enable_retry;
+ 	int disable_planes;
++
++	int repaint_msec_hint;
+ 	int destroying;
+ 	struct wl_list feedback_list;
+ 	struct weston_output_capture_info *capture_info;
+@@ -1586,6 +1591,9 @@
+ 
+ 	clockid_t presentation_clock;
+ 	int32_t repaint_msec;
++
++	int32_t repaint_msec_planes;
++	enum weston_iosurface_scanout iosurface_scanout;
+ 	struct timespec last_repaint_start;
+ 
+ 	unsigned int activate_serial;
+@@ -2605,6 +2613,7 @@
+ 	WESTON_BACKEND_VNC,
+ 	WESTON_BACKEND_WAYLAND,
+ 	WESTON_BACKEND_X11,
++	WESTON_BACKEND_PIE,
+ };
+ 
+ enum weston_renderer_type {
+--- a/libweston/backend-headless/headless.c
++++ b/libweston/backend-headless/headless.c
+@@ -25,6 +25,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Select Cairo decorations and native buffer imports. */
+ 
+ #include "config.h"
+ 
+@@ -43,10 +44,14 @@
+ #include "pixman-renderer.h"
+ #include "renderer-gl/gl-renderer.h"
+ #include "renderer-vulkan/vulkan-renderer.h"
++#ifdef HAVE_CAIRO
+ #include "renderer-borders.h"
++#endif
+ #include "shared/weston-drm-fourcc.h"
+ #include "shared/weston-egl-ext.h"
++#ifdef HAVE_CAIRO
+ #include "shared/cairo-util.h"
++#endif
+ #include "shared/xalloc.h"
+ #include "shared/timespec-util.h"
+ #include "linux-dmabuf.h"
+@@ -88,7 +93,9 @@
+ 	weston_renderbuffer_t renderbuffer;
+ 
+ 	struct frame *frame;
++#ifdef HAVE_CAIRO
+ 	struct weston_renderer_borders borders;
++#endif
+ };
+ 
+ static const uint32_t headless_formats[] = {
+@@ -148,6 +155,7 @@
+ static void
+ headless_output_update_renderer_border(struct headless_output *output)
+ {
++#ifdef HAVE_CAIRO
+ 	if (!output->frame)
+ 		return;
+ 	if (!(frame_status(output->frame) & FRAME_STATUS_REPAINT))
+@@ -155,6 +163,7 @@
+ 
+ 	weston_renderer_borders_update(&output->borders, output->frame,
+ 				       &output->base);
++#endif
+ }
+ 
+ static int
+@@ -190,16 +199,20 @@
+ 	struct weston_compositor *compositor = output->base.compositor;
+ 	const struct weston_renderer *renderer = compositor->renderer;
+ 
++#ifdef HAVE_CAIRO
+ 	weston_renderer_borders_fini(&output->borders, &output->base);
++#endif
+ 
+ 	renderer->destroy_renderbuffer(output->renderbuffer);
+ 	output->renderbuffer = NULL;
+ 	renderer->gl->output_destroy(&output->base);
+ 
++#ifdef HAVE_CAIRO
+ 	if (output->frame) {
+ 		frame_destroy(output->frame);
+ 		output->frame = NULL;
+ 	}
++#endif
+ }
+ 
+ static void
+@@ -208,16 +221,20 @@
+ 	struct weston_compositor *compositor = output->base.compositor;
+ 	const struct weston_renderer *renderer = compositor->renderer;
+ 
++#ifdef HAVE_CAIRO
+ 	weston_renderer_borders_fini(&output->borders, &output->base);
++#endif
+ 
+ 	renderer->destroy_renderbuffer(output->renderbuffer);
+ 	output->renderbuffer = NULL;
+ 	renderer->vulkan->output_destroy(&output->base);
+ 
++#ifdef HAVE_CAIRO
+ 	if (output->frame) {
+ 		frame_destroy(output->frame);
+ 		output->frame = NULL;
+ 	}
++#endif
+ }
+ 
+ static void
+@@ -286,6 +303,7 @@
+ 	const struct weston_mode *mode = output->base.current_mode;
+ 	struct gl_renderer_fbo_options options = { 0 };
+ 
++#ifdef HAVE_CAIRO
+ 	if (b->decorate) {
+ 		/*
+ 		 * Start with a dummy exterior size and then resize, because
+@@ -303,7 +321,9 @@
+ 		options.fb_size.height = frame_height(output->frame);
+ 		frame_interior(output->frame, &options.area.x, &options.area.y,
+ 			       &options.area.width, &options.area.height);
+-	} else {
++	} else
++#endif
++	{
+ 		options.area.x = 0;
+ 		options.area.y = 0;
+ 		options.area.width = mode->width;
+@@ -314,10 +334,12 @@
+ 
+ 	if (renderer->gl->output_fbo_create(&output->base, &options) < 0) {
+ 		weston_log("failed to create gl renderer output state\n");
++#ifdef HAVE_CAIRO
+ 		if (output->frame) {
+ 			frame_destroy(output->frame);
+ 			output->frame = NULL;
+ 		}
++#endif
+ 		return -1;
+ 	}
+ 
+@@ -343,6 +365,7 @@
+ 	const struct weston_mode *mode = output->base.current_mode;
+ 	struct vulkan_renderer_surfaceless_options options = { 0 };
+ 
++#ifdef HAVE_CAIRO
+ 	if (b->decorate) {
+ 		/*
+ 		 * Start with a dummy exterior size and then resize, because
+@@ -360,7 +383,9 @@
+ 		options.fb_size.height = frame_height(output->frame);
+ 		frame_interior(output->frame, &options.area.x, &options.area.y,
+ 			       &options.area.width, &options.area.height);
+-	} else {
++	} else
++#endif
++	{
+ 		options.area.x = 0;
+ 		options.area.y = 0;
+ 		options.area.width = mode->width;
+@@ -371,10 +396,12 @@
+ 
+ 	if (renderer->vulkan->output_surfaceless_create(&output->base, &options) < 0) {
+ 		weston_log("failed to create vulkan renderer output state\n");
++#ifdef HAVE_CAIRO
+ 		if (output->frame) {
+ 			frame_destroy(output->frame);
+ 			output->frame = NULL;
+ 		}
++#endif
+ 		return -1;
+ 	}
+ 
+@@ -635,8 +662,10 @@
+ 			headless_head_destroy(base);
+ 	}
+ 
++#ifdef HAVE_CAIRO
+ 	if (b->theme)
+ 		theme_destroy(b->theme);
++#endif
+ 
+ 	if (b->use_fake_seat)
+ 		headless_input_destroy(b);
+@@ -683,6 +712,7 @@
+ 
+ 	b->decorate = config->decorate;
+ 	b->output_fb_alpha_encoding = config->output_fb_alpha_encoding;
++#ifdef HAVE_CAIRO
+ 	if (b->decorate) {
+ 		b->theme = theme_create();
+ 		if (!b->theme) {
+@@ -691,6 +721,13 @@
+ 		}
+ 	}
+ 
++#else
++	if (b->decorate) {
++		weston_log("Output decorations need Cairo\n");
++		goto err_free;
++	}
++#endif
++
+ 	b->formats_count = ARRAY_LENGTH(headless_formats);
+ 	b->formats = pixel_format_get_array(headless_formats, b->formats_count);
+ 
+@@ -756,10 +793,12 @@
+ 		if (ret < 0)
+ 			goto err_input;
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ 		/* Support zwp_linux_explicit_synchronization_unstable_v1 to enable
+ 		 * testing. */
+ 		if (linux_explicit_synchronization_setup(compositor) < 0)
+ 			goto err_input;
++#endif
+ 	}
+ 
+ 	ret = weston_plugin_api_register(compositor,
+@@ -774,8 +813,10 @@
+ 	return b;
+ 
+ err_input:
++#ifdef HAVE_CAIRO
+ 	if (b->theme)
+ 		theme_destroy(b->theme);
++#endif
+ err_free:
+ 	if (b->use_fake_seat)
+ 		headless_input_destroy(b);
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -109,6 +109,8 @@
+ 
+ #define DEFAULT_REPAINT_WINDOW 7 /* milliseconds */
+ 
++#define DEFAULT_REPAINT_WINDOW_PLANES 3
++
+ static void
+ weston_output_transform_scale_init(struct weston_output *output,
+ 				   uint32_t transform, uint32_t scale);
+@@ -987,7 +989,7 @@
+ 	wl_resource_destroy(feedback->resource);
+ }
+ 
+-void
++WL_EXPORT void
+ weston_presentation_feedback_discard_list(struct wl_list *list)
+ {
+ 	struct weston_presentation_feedback *feedback, *tmp;
+@@ -4151,7 +4153,9 @@
+ 	int refresh_msec = refresh_nsec / 1000000;
+ 	int repaint_msec;
+ 
+-	repaint_msec = output->compositor->repaint_msec;
++	repaint_msec = output->repaint_msec_hint > 0 ?
++		       output->repaint_msec_hint :
++		       output->compositor->repaint_msec;
+ 
+ 	/* repaint_msec is, roughly speaking, the amount of time the compositor
+ 	 * reserves before presentation to complete a repaint.
+@@ -4253,7 +4257,7 @@
+  * Walk the output list and set the compositor repaint timer to fire at the
+  * next best time to repaint.
+  */
+-void
++WL_EXPORT void
+ weston_repaint_timer_arm(struct weston_compositor *compositor)
+ {
+ 	struct weston_output *output;
+@@ -4570,6 +4574,13 @@
+ 	 */
+ 	if (output->backend->deferred &&
+ 	    !(presented_flags & WP_PRESENTATION_FEEDBACK_INVALID)) {
++		if (output->presentation_refresh_valid) {
++			weston_presentation_feedback_present_list(&output->feedback_list,
++				output, output->presentation_refresh_nsec, stamp,
++				output->msc, presented_flags);
++			output->frame_time = *stamp;
++			output->frame_flags = presented_flags;
++		}
+ 		output->repaint_status = REPAINT_DEFERRED;
+ 		return;
+ 	}
+@@ -4603,7 +4614,7 @@
+ 	refresh_nsec = millihz_to_nsec(output->current_mode->refresh);
+ 	if (!(presented_flags & WP_PRESENTATION_FEEDBACK_INVALID)) {
+ 		weston_presentation_feedback_present_list(&output->feedback_list,
+-							  output, refresh_nsec, stamp,
++							  output, output->presentation_refresh_valid ? output->presentation_refresh_nsec : (uint32_t)refresh_nsec, stamp,
+ 							  output->msc,
+ 							  presented_flags);
+ 	}
+@@ -6237,6 +6248,44 @@
+ 				       compositor, NULL);
+ }
+ 
++static void
++log_pie_render_state(struct weston_compositor *compositor,
++		     struct weston_output *output, const char *reason)
++{
++	struct weston_log_scope *scope;
++	const char *state;
++
++	if (!compositor->weston_log_ctx)
++		return;
++	scope = weston_log_get_scope(compositor->weston_log_ctx, "pie");
++	if (!scope)
++		return;
++
++	switch (compositor->state) {
++	case WESTON_COMPOSITOR_ACTIVE: state = "active"; break;
++	case WESTON_COMPOSITOR_IDLE: state = "idle"; break;
++	case WESTON_COMPOSITOR_OFFSCREEN: state = "offscreen"; break;
++	case WESTON_COMPOSITOR_SLEEPING: state = "sleeping"; break;
++	default: state = "unknown"; break;
++	}
++
++	if (!output) {
++		if (wl_list_empty(&compositor->output_list))
++			weston_log_scope_printf(scope,
++				"pie: render state reason=%s compositor=%s session=%d output=none\n",
++				reason, state, compositor->session_active);
++		wl_list_for_each(output, &compositor->output_list, link)
++			log_pie_render_state(compositor, output, reason);
++		return;
++	}
++
++	weston_log_scope_printf(scope,
++		"pie: render state reason=%s compositor=%s session=%d output=%s ready=%d power=%s repaint-needed=%d repaint-status=%d\n",
++		reason, state, compositor->session_active, output->name ? output->name : "unnamed",
++		output->ready, output->power_state == WESTON_OUTPUT_POWER_NORMAL ? "normal" : "forced-off",
++		output->repaint_needed, output->repaint_status);
++}
++
+ /** Set a DPMS mode on all of the compositor's outputs
+  *
+  * \param compositor The compositor instance
+@@ -6277,6 +6326,8 @@
+ 	 * signal because that may try to schedule a repaint which
+ 	 * will not work if the compositor is still sleeping */
+ 	compositor->state = WESTON_COMPOSITOR_ACTIVE;
++	if (old_state != compositor->state)
++		log_pie_render_state(compositor, NULL, "wake");
+ 
+ 	switch (old_state) {
+ 	case WESTON_COMPOSITOR_SLEEPING:
+@@ -6311,6 +6362,7 @@
+ 	case WESTON_COMPOSITOR_SLEEPING:
+ 	default:
+ 		compositor->state = WESTON_COMPOSITOR_OFFSCREEN;
++		log_pie_render_state(compositor, NULL, "offscreen");
+ 		wl_event_source_timer_update(compositor->idle_source, 0);
+ 	}
+ }
+@@ -6335,6 +6387,7 @@
+ 
+ 	wl_event_source_timer_update(compositor->idle_source, 0);
+ 	compositor->state = WESTON_COMPOSITOR_SLEEPING;
++	log_pie_render_state(compositor, NULL, "sleep");
+ 	weston_compositor_dpms(compositor, WESTON_DPMS_OFF);
+ 	wl_signal_emit(&compositor->sleep_signal, compositor);
+ }
+@@ -6360,6 +6413,7 @@
+ 		return 1;
+ 
+ 	compositor->state = WESTON_COMPOSITOR_IDLE;
++	log_pie_render_state(compositor, NULL, "idle");
+ 	wl_signal_emit(&compositor->idle_signal, compositor);
+ 
+ 	return 1;
+@@ -9157,7 +9211,11 @@
+ 	struct weston_view *view;
+ 	enum dpms_enum dpms;
+ 
++	bool changed = output->power_state != power;
+ 	output->power_state = power;
++	if (changed)
++		log_pie_render_state(output->compositor, output,
++			power == WESTON_OUTPUT_POWER_NORMAL ? "power-on" : "power-off");
+ 
+ 	if (output->compositor->state == WESTON_COMPOSITOR_SLEEPING ||
+ 	    output->compositor->state == WESTON_COMPOSITOR_OFFSCREEN)
+@@ -10535,6 +10593,7 @@
+ 
+ 	ec->output_id_pool = 0;
+ 	ec->repaint_msec = DEFAULT_REPAINT_WINDOW;
++	ec->repaint_msec_planes = DEFAULT_REPAINT_WINDOW_PLANES;
+ 
+ 	ec->activate_serial = 1;
+ 
+@@ -11119,7 +11178,10 @@
+ weston_compositor_destroy(struct weston_compositor *compositor)
+ {
+ 	/* prevent further rendering while shutting down */
+-	compositor->state = WESTON_COMPOSITOR_OFFSCREEN;
++	if (compositor->state != WESTON_COMPOSITOR_OFFSCREEN) {
++		compositor->state = WESTON_COMPOSITOR_OFFSCREEN;
++		log_pie_render_state(compositor, NULL, "destroy");
++	}
+ 
+ 	wl_signal_emit_mutable(&compositor->destroy_signal, compositor);
+ 
+@@ -11198,6 +11260,7 @@
+ }
+ 
+ static const char * const backend_map[] = {
++	[WESTON_BACKEND_PIE] = "pie-backend.so",
+ 	[WESTON_BACKEND_DRM] =		"drm-backend.so",
+ 	[WESTON_BACKEND_HEADLESS] =	"headless-backend.so",
+ 	[WESTON_BACKEND_PIPEWIRE] =	"pipewire-backend.so",
+@@ -11564,6 +11627,7 @@
+ {
+ 	if (!output->ready) {
+ 		output->ready = true;
++		log_pie_render_state(output->compositor, output, "output-ready");
+ 		weston_output_schedule_repaint(output);
+ 	}
+ }
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -24,6 +24,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Declare repaint timing, animation cleanup and PIE button dispatch. */
+ 
+ #ifndef LIBWESTON_INTERNAL_H
+ #define LIBWESTON_INTERNAL_H
+@@ -910,7 +911,7 @@
+ void
+ weston_compositor_apply_transactions(struct weston_compositor *compositor);
+ 
+-void
++WL_EXPORT void
+ weston_repaint_timer_arm(struct weston_compositor *compositor);
+ 
+ struct timespec
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -206,7 +206,7 @@
+ 	install_dir: dir_data_pc
+ )
+ 
+-if get_option('backend-drm')
++if get_option('backend-drm') or get_option('backend-pie')
+ 	dep_libseat = dependency('libseat', version: '>= 0.4')
+ 	srcs_session_helper = [
+ 		'launcher-libseat.c',
+@@ -255,6 +255,7 @@
+ 	include_directories: include_directories('.')
+ )
+ 
++if get_option('cairo')
+ lib_renderer_borders = static_library(
+ 	'renderer-borders',
+ 	'renderer-borders.c',
+@@ -272,6 +273,10 @@
+ 	dependencies: dep_lib_cairo_shared
+ )
+ 
++else
++	dep_lib_renderer_borders = declare_dependency()
++endif
++
+ subdir('color-lcms')
+ subdir('renderer-gl')
+ subdir('renderer-vulkan')
+--- a/meson.build
++++ b/meson.build
+@@ -43,7 +43,7 @@
+ dir_sysconf = dir_prefix / get_option('sysconfdir')
+ dir_gitlab_ci = meson.project_source_root() / '.gitlab-ci'
+ 
+-public_inc = include_directories('include')
++public_inc = include_directories('include', 'debian/src/include')
+ common_inc = [ include_directories('.'), public_inc ]
+ 
+ pkgconfig = import('pkgconfig')
+@@ -157,6 +157,9 @@
+ config_h.set_quoted('LIBWESTON_MODULEDIR', dir_module_libweston)
+ 
+ backend_default = get_option('backend-default')
++if host_machine.system() == 'darwin' and get_option('backend-pie')
++	backend_default = 'pie'
++endif
+ if backend_default == 'auto'
+ 	foreach b : [ 'headless', 'x11', 'wayland', 'drm' ]
+ 		if get_option('backend-' + b)
+@@ -251,6 +254,7 @@
+ subdir('protocol')
+ subdir('shared')
+ subdir('libweston')
++subdir('debian/src/libweston/backend-pie')
+ subdir('xwayland')
+ subdir('frontend')
+ subdir('desktop-shell')
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -2,6 +2,9 @@
+ #  --with-cairo=[image|gl|glesv2] Which Cairo renderer to use for the clients
+ # It is hardcoded to cairo-image for now.
+ 
++option('backend-pie', type: 'boolean', value: false, description: 'PIE display service backend')
++option('cairo', type: 'boolean', value: true, description: 'Cairo clients and output decorations')
++
+ option(
+ 	'backend-drm',
+ 	type: 'boolean',
+@@ -47,7 +50,7 @@
+ option(
+ 	'backend-default',
+ 	type: 'combo',
+-	choices: [ 'auto', 'drm', 'wayland', 'x11', 'headless', 'rdp' ],
++	choices: [ 'auto', 'pie', 'drm', 'wayland', 'x11', 'headless', 'rdp' ],
+ 	value: 'drm',
+ 	description: 'Default backend when no parent display server detected'
+ )
+--- a/shared/meson.build
++++ b/shared/meson.build
+@@ -42,6 +42,8 @@
+ 	include_directories: public_inc,
+ )
+ 
++if get_option('cairo')
++config_h.set('HAVE_CAIRO', '1')
+ srcs_cairo_shared = [
+ 	'image-loader.c',
+ 	'cairo-util.c',
+@@ -99,6 +101,10 @@
+ 	dependencies: deps_cairo_shared
+ )
+ 
++else
++	dep_lib_cairo_shared = declare_dependency()
++endif
++
+ dep_matrix_c = declare_dependency(
+ 	sources: 'matrix.c',
+ 	include_directories: public_inc,

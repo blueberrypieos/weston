@@ -1,0 +1,66 @@
+Source: weston
+Section: community/x11
+Priority: optional
+Maintainer: Maxwell <maxwell@blueberrypieos.com>
+Build-Depends: pietoolchain-host (>= 0.3.3), pietoolchain-sdk (>= 0.3.6),
+ meson:native (>= 0.63.0), ninja-build:native, pkgconf:native, python3:native,
+ gcc:native, g++:native, libwayland-bin:native, glslang-tools:native,
+ libwayland-dev (>= 1.26.0+ds1-1), wayland-protocols-dev (>= 1.49+ds1-1),
+ pie-wayland-protocols (>= 1), libxkbcommon-dev (>= 1.13.2+ds1-1),
+ libpixman-dev (>= 0.46.4+ds1-1), libinput-dev (>= 1.32.0+ds1-1),
+ libevdev-dev (>= 1.14.0+ds1-1), libudev-dev (>= 1), libseat-dev (>= 0.9.3+ds1-1),
+ libdisplay-info-dev (>= 0.4.0+ds1-1), libcairo-dev (>= 1.18.6+ds1-1),
+ libpng-dev (>= 1.6.59+ds1-1),
+ libvulkan-dev (>= 1.4.363.0+ds1-1), pieosurfaceframework-dev (>= 1),
+ piedisplay-dev (>= 1), blueberry-pie-os-kernel-dev (>= 12377.121.6+pie17)
+Standards-Version: 4.7.4
+Homepage: https://wayland.freedesktop.org/
+Vcs-Git: https://github.com/blueberrypieos/weston.git -b blueberry-pie-os/latest
+Vcs-Browser: https://github.com/blueberrypieos/weston
+Rules-Requires-Root: no
+
+Package: weston
+Architecture: darwin-arm64
+Depends: libweston-16-0 (= ${binary:Version}), libsystem (>= 1356-9),
+ libwayland (>= 1.26.0+ds1-1), libinput (>= 1.32.0+ds1-1),
+ libevdev (>= 1.14.0+ds1-1), libpixman (>= 0.46.4+ds1-1),
+ libxkbcommon (>= 1.13.2+ds1-1), libdisplay-info (>= 0.4.0+ds1-1),
+ pieosurfaceframework (>= 1), corefoundation (>= 1153.18+ds1-2),
+ piedisplay (>= 1), xkeyboard-config (>= 2.48+ds1-1),
+ libcairo (>= 1.18.6+ds1-1), libpng (>= 1.6.59+ds1-1),
+ fontconfig (>= 2.17.1+ds1-1), fonts-dejavu (>= 2.37+ds1-1),
+ libvulkan (>= 1.4.363.0+ds1-1)
+Description: Wayland compositor for PIE
+ Weston runs the desktop and kiosk shells on the display service.
+ It includes a terminal, an on-screen keyboard and sample clients.
+
+Package: libweston-16-0
+Section: community/libs
+Architecture: darwin-arm64
+Depends: libsystem (>= 1356-9), libwayland (>= 1.26.0+ds1-1),
+ libpixman (>= 0.46.4+ds1-1), libxkbcommon (>= 1.13.2+ds1-1),
+ libinput (>= 1.32.0+ds1-1), libudev (>= 1), libseat (>= 0.9.3+ds1-1),
+ pieosurfaceframework (>= 1), corefoundation (>= 1153.18+ds1-2),
+ libbsm (>= 21+ds3-3), libcairo (>= 1.18.6+ds1-1),
+ libpng (>= 1.6.59+ds1-1)
+Description: compositor library and display backends
+ Libweston composes surfaces and handles input and presentation timing.
+ The PIE backend shares scanout buffers with the display service.
+ The headless backend supports offscreen composition.
+
+Package: libweston-16-dev
+Section: community/libdevel
+Architecture: darwin-arm64
+Depends: libweston-16-0 (= ${binary:Version}),
+ libwayland-dev (>= 1.26.0+ds1-1), libpixman-dev (>= 0.46.4+ds1-1),
+ libxkbcommon-dev (>= 1.13.2+ds1-1)
+Description: compositor library development files
+ Headers, shared library links and protocol definitions for libweston.
+
+Package: pie-session
+Section: community/x11
+Architecture: darwin-arm64
+Depends: weston (= ${binary:Version}), piedisplay (>= 1), blueberry-pie-os-init (>= 8)
+Description: boot compositor session for PIE
+ Launchd starts Weston at boot with the PIE display service.
+ The shell comes from weston.ini.

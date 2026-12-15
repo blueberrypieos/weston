@@ -1,0 +1,188 @@
+Description: Load panel launchers from desktop entries and check executable paths
+ Scale launcher icons and use a fallback icon when loading fails.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/clients/desktop-shell.c
++++ b/clients/desktop-shell.c
+@@ -21,6 +21,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-14: Read desktop entries, reject empty launchers and check paths on activation. */
+ 
+ #include "config.h"
+ 
+@@ -52,6 +53,7 @@
+ #include "shared/timespec-util.h"
+ 
+ #include "window.h"
++#include "desktop-entry.h"
+ 
+ #include "single-pixel-buffer-v1-client-protocol.h"
+ #include "tablet-unstable-v2-client-protocol.h"
+@@ -144,7 +146,6 @@
+ 	struct panel *panel;
+ 	cairo_surface_t *icon;
+ 	int focused, pressed;
+-	char *path;
+ 	char *displayname;
+ 	struct wl_list link;
+ 	struct custom_env env;
+@@ -218,6 +219,13 @@
+ {
+ 	pid_t pid;
+ 
++	if (!widget->argp || !widget->argp[0] || !widget->argp[0][0])
++		return;
++	if (strchr(widget->argp[0], '/') && !pie_command_executable(widget->argp[0])) {
++		fprintf(stderr, "Cannot find executable for %s: %s\n",
++			widget->displayname, widget->argp[0]);
++		return;
++	}
+ 	pid = fork();
+ 	if (pid < 0) {
+ 		fprintf(stderr, "fork failed: %s\n", strerror(errno));
+@@ -633,7 +641,6 @@
+ {
+ 	custom_env_fini(&launcher->env);
+ 
+-	free(launcher->path);
+ 	free(launcher->displayname);
+ 
+ 	cairo_surface_destroy(launcher->icon);
+@@ -704,13 +711,36 @@
+ 	cairo_t *cr;
+ 
+ 	status = cairo_surface_status(surface);
+-	if (status == CAIRO_STATUS_SUCCESS)
+-		return surface;
++	if (status == CAIRO_STATUS_SUCCESS) {
++		int width = cairo_image_surface_get_width(surface);
++		int height = cairo_image_surface_get_height(surface);
++		double scale = 24.0 / fmax(width, height);
++		cairo_surface_t *small;
++
++		if (scale >= 1)
++			return surface;
++		small = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 24, 24);
++		cr = cairo_create(small);
++		cairo_translate(cr, (24 - width * scale) / 2,
++				(24 - height * scale) / 2);
++		cairo_scale(cr, scale, scale);
++		cairo_set_source_surface(cr, surface, 0, 0);
++		cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
++		cairo_paint(cr);
++		cairo_destroy(cr);
++		cairo_surface_destroy(surface);
++		return small;
++	}
+ 
+ 	cairo_surface_destroy(surface);
+ 	fprintf(stderr, "ERROR loading icon from file '%s', error: '%s'\n",
+ 		icon, cairo_status_to_string(status));
+ 
++	surface = cairo_image_surface_create_from_png(DATADIR "/weston/icon_window.png");
++	if (cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS)
++		return surface;
++	cairo_surface_destroy(surface);
++
+ 	/* draw fallback icon */
+ 	surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+ 					     20, 20);
+@@ -734,20 +764,38 @@
+ }
+ 
+ static void
+-panel_add_launcher(struct panel *panel, const char *icon, const char *path, const char *displayname)
++panel_add_launcher(struct panel *panel, const char *icon, const char *displayname,
++		   const char *path, const struct pie_command *command)
+ {
+ 	struct panel_launcher *launcher;
++	char *program = command ? pie_command_path(command->argv[0]) : NULL;
+ 
++	if (command && !program) {
++		fprintf(stderr, "Cannot find executable for %s: %s\n",
++			displayname, command->argv[0]);
++		return;
++	}
+ 	launcher = xzalloc(sizeof *launcher);
+-	launcher->icon = load_icon_or_fallback(icon);
+-	launcher->path = xstrdup(path);
+-	launcher->displayname = xstrdup(displayname);
+-
+ 	custom_env_init_from_environ(&launcher->env);
+-	custom_env_add_from_exec_string(&launcher->env, launcher->path);
++	if (command) {
++		custom_env_add_arg(&launcher->env, program);
++		free(program);
++		for (size_t i = 1; i < command->argc; i++)
++			custom_env_add_arg(&launcher->env, command->argv[i]);
++	} else {
++		custom_env_add_from_exec_string(&launcher->env, path);
++	}
+ 	launcher->envp = custom_env_get_envp(&launcher->env);
+ 	launcher->argp = custom_env_get_argp(&launcher->env);
++	if (!launcher->argp[0] || !launcher->argp[0][0]) {
++		fprintf(stderr, "Empty launcher command for %s\n", displayname);
++		custom_env_fini(&launcher->env);
++		free(launcher);
++		return;
++	}
+ 
++	launcher->icon = load_icon_or_fallback(icon);
++	launcher->displayname = xstrdup(displayname);
+ 	launcher->panel = panel;
+ 	wl_list_insert(panel->launcher_list.prev, &launcher->link);
+ 
+@@ -1534,9 +1582,9 @@
+ 	struct weston_config_section *s;
+ 	char *icon, *path, *displayname;
+ 	const char *name;
+-	int count;
++	struct desktop_entry *entries;
++	size_t count;
+ 
+-	count = 0;
+ 	s = NULL;
+ 	while (weston_config_next_section(desktop->config, &s, &name)) {
+ 		if (strcmp(name, "launcher") != 0)
+@@ -1545,12 +1593,11 @@
+ 		weston_config_section_get_string(s, "icon", &icon, NULL);
+ 		weston_config_section_get_string(s, "path", &path, NULL);
+ 		weston_config_section_get_string(s, "displayname", &displayname, NULL);
+-		if (displayname == NULL)
++		if (displayname == NULL && path)
+ 			displayname = xstrdup(basename(path));
+ 
+ 		if (icon != NULL && path != NULL) {
+-			panel_add_launcher(panel, icon, path, displayname);
+-			count++;
++			panel_add_launcher(panel, icon, displayname, path, NULL);
+ 		} else {
+ 			fprintf(stderr, "invalid launcher section\n");
+ 		}
+@@ -1560,16 +1607,13 @@
+ 		free(displayname);
+ 	}
+ 
+-	if (count == 0) {
+-		char *name = file_name_with_datadir("terminal.png");
+-
+-		/* add default launcher */
+-		panel_add_launcher(panel,
+-				   name,
+-				   BINDIR "/weston-terminal",
+-				   "Terminal");
+-		free(name);
++	count = desktop_entries(DATADIR, &entries);
++	for (size_t i = 0; i < count; i++) {
++		panel_add_launcher(panel, entries[i].icon, entries[i].name,
++				   NULL, &entries[i].command);
++		desktop_entry_fini(&entries[i]);
+ 	}
++	free(entries);
+ }
+ 
+ static void

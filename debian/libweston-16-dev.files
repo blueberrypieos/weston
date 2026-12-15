@@ -1,0 +1,5 @@
+usr/include
+usr/lib/libweston-16.dylib
+usr/lib/pkgconfig
+usr/share/pkgconfig
+usr/share/libweston-16

@@ -1,0 +1,14 @@
+0001-darwin-modules.patch
+0002-darwin-events.patch
+0003-format-modifiers.patch
+0004-iosurface.patch
+0005-pixman-iosurface.patch
+0006-display-hooks.patch
+0007-input-hooks.patch
+0008-desktop-outputs.patch
+0009-desktop-switcher.patch
+0010-panel-launchers.patch
+0011-clients.patch
+0012-output-enter.patch
+0013-optional-sources.patch
+0014-data-icons.patch

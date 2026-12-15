@@ -1,0 +1,348 @@
+Description: Finish animations and maintain desktop backgrounds across output changes
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -22,6 +22,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-14: Handle output loss and configure gamepad window selection. */
+ 
+ #include "config.h"
+ 
+@@ -1513,6 +1514,7 @@
+ 			     struct shell_surface, output_destroy_listener);
+ 
+ 	shsurf->output = NULL;
++	wl_list_remove(&listener->link);
+ 	shsurf->output_destroy_listener.notify = NULL;
+ 
+ 	shsurf->fullscreen_output = NULL;
+@@ -2002,6 +2004,7 @@
+ 	    shsurf->shell->win_close_animation_type == ANIMATION_FADE) {
+ 
+ 		if (shsurf->shell->compositor->state == WESTON_COMPOSITOR_ACTIVE &&
++		    shsurf->view->output &&
+ 		    shsurf->view->output->power_state == WESTON_OUTPUT_POWER_NORMAL) {
+ 			struct weston_coord_global pos;
+ 
+@@ -3743,6 +3746,8 @@
+ 			weston_fade_run(shell->fade.curtain->view,
+ 					1.0 - tint, tint,
+ 					shell_fade_done, shell);
++		if (!shell->fade.animation)
++			shell_fade_done(NULL, shell);
+ 	}
+ }
+ 
+@@ -3751,6 +3756,7 @@
+ {
+ 	struct desktop_shell *shell = data;
+ 
++	shell->fade.startup_idle = NULL;
+ 	assert(shell->startup_animation_type == ANIMATION_FADE ||
+ 	       shell->startup_animation_type == ANIMATION_NONE);
+ 
+@@ -3759,22 +3765,30 @@
+ }
+ 
+ static void
++shell_fade_cancel_startup(struct desktop_shell *shell)
++{
++	if (shell->fade.startup_timer)
++		wl_event_source_remove(shell->fade.startup_timer);
++	if (shell->fade.startup_idle)
++		wl_event_source_remove(shell->fade.startup_idle);
++	shell->fade.startup_timer = NULL;
++	shell->fade.startup_idle = NULL;
++}
++
++static void
+ shell_fade_startup(struct desktop_shell *shell)
+ {
+ 	struct wl_event_loop *loop;
+-	bool has_fade = false;
+ 
+ 	if (!shell->fade.startup_timer)
+ 		return;
+ 
+-	wl_event_source_remove(shell->fade.startup_timer);
+-	shell->fade.startup_timer = NULL;
+-	has_fade = true;
+-
+-	if (has_fade) {
+-		loop = wl_display_get_event_loop(shell->compositor->wl_display);
++	shell_fade_cancel_startup(shell);
++	loop = wl_display_get_event_loop(shell->compositor->wl_display);
++	shell->fade.startup_idle =
+ 		wl_event_loop_add_idle(loop, do_shell_fade_startup, shell);
+-	}
++	if (!shell->fade.startup_idle)
++		do_shell_fade_startup(shell);
+ }
+ 
+ static int
+@@ -3812,7 +3826,11 @@
+ 	loop = wl_display_get_event_loop(shell->compositor->wl_display);
+ 	shell->fade.startup_timer =
+ 		wl_event_loop_add_timer(loop, fade_startup_timeout, shell);
+-	wl_event_source_timer_update(shell->fade.startup_timer, 15000);
++	if (!shell->fade.startup_timer ||
++	    wl_event_source_timer_update(shell->fade.startup_timer, 15000) < 0) {
++		shell_fade_cancel_startup(shell);
++		do_shell_fade_startup(shell);
++	}
+ }
+ 
+ static void
+@@ -4383,10 +4401,41 @@
+ }
+ 
+ static void
++shell_output_fallback_create(struct shell_output *shell_output)
++{
++	struct desktop_shell *shell = shell_output->shell;
++	struct weston_output *output = shell_output->output;
++	struct weston_layer_entry *bottom;
++	struct weston_curtain_params params = {
++		.r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0,
++		.pos = output->pos,
++		.width = output->width, .height = output->height,
++		.capture_input = false,
++	};
++
++	if (shell_output->fallback)
++		weston_shell_utils_curtain_destroy(shell_output->fallback);
++	str_printf(&params.label, "fallback background for %s", output->name);
++	shell_output->fallback =
++		weston_shell_utils_curtain_create(shell->compositor, &params);
++	if (!shell_output->fallback)
++		return;
++	weston_view_set_output(shell_output->fallback->view, output);
++	bottom = container_of(shell->background_layer.view_list.link.prev,
++			      struct weston_layer_entry, link);
++	weston_view_move_to_layer(shell_output->fallback->view, bottom);
++}
++
++static void
+ shell_output_destroy(struct shell_output *shell_output)
+ {
+ 	struct desktop_shell *shell = shell_output->shell;
+ 
++	if (shell_output->fallback) {
++		weston_shell_utils_curtain_destroy(shell_output->fallback);
++		shell_output->fallback = NULL;
++	}
++
+ 	if (!shell->disallow_output_changed_move) {
+ 		shell_for_each_layer(shell, shell_output_changed_move_layer, NULL);
+ 	}
+@@ -4394,13 +4443,18 @@
+ 	if (shell_output->panel_surface) {
+ 		wl_list_remove(&shell_output->panel_surface_listener.link);
+ 		shell_output->panel_surface->committed_private = NULL;
++		if (shell_output->panel_surface->output == shell_output->output)
++			shell_output->panel_surface->output = NULL;
+ 	}
+ 	if (shell_output->background_surface) {
+ 		wl_list_remove(&shell_output->background_surface_listener.link);
+ 		shell_output->background_surface->committed_private = NULL;
++		if (shell_output->background_surface->output == shell_output->output)
++			shell_output->background_surface->output = NULL;
+ 	}
+ 	wl_list_remove(&shell_output->destroy_listener.link);
+ 	wl_list_remove(&shell_output->link);
++	shell_output->output->shell_private = NULL;
+ 	free(shell_output);
+ }
+ 
+@@ -4409,8 +4463,17 @@
+ {
+ 	struct shell_output *shell_output =
+ 		container_of(listener, struct shell_output, destroy_listener);
++	struct desktop_shell *shell = shell_output->shell;
+ 
+ 	shell_output_destroy(shell_output);
++	if (wl_list_empty(&shell->output_list) &&
++	    (shell->fade.startup_timer || shell->fade.startup_idle)) {
++		shell_fade_cancel_startup(shell);
++		if (shell->fade.curtain && !shell->fade.animation && !shell->locked) {
++			weston_shell_utils_curtain_destroy(shell->fade.curtain);
++			shell->fade.curtain = NULL;
++		}
++	}
+ }
+ 
+ static void
+@@ -4462,6 +4525,7 @@
+ 
+ 	handle_output_resized_shsurfs(shell);
+ 
++	shell_output_fallback_create(sh_output);
+ 	shell_resize_surface_to_output(shell, sh_output->background_surface, output);
+ 	shell_resize_surface_to_output(shell, sh_output->panel_surface, output);
+ }
+@@ -4488,6 +4552,8 @@
+ 	if (!shell->disallow_output_changed_move && wl_list_length(&shell->output_list) == 1)
+ 		shell_for_each_layer(shell,
+ 				     shell_output_changed_move_layer, NULL);
++
++	shell_output_fallback_create(shell_output);
+ }
+ 
+ static void
+@@ -4630,8 +4696,7 @@
+ 	if (shell->fade.curtain)
+ 		weston_shell_utils_curtain_destroy(shell->fade.curtain);
+ 
+-	if (shell->fade.startup_timer)
+-		wl_event_source_remove(shell->fade.startup_timer);
++	shell_fade_cancel_startup(shell);
+ 
+ 	wl_list_for_each_safe(shell_output, tmp, &shell->output_list, link)
+ 		shell_output_destroy(shell_output);
+--- a/desktop-shell/shell.h
++++ b/desktop-shell/shell.h
+@@ -22,6 +22,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-14: Track the startup fade and fallback backgrounds. */
+ 
+ #ifndef WESTON_DESKTOP_SHELL_H
+ #define WESTON_DESKTOP_SHELL_H
+@@ -241,6 +242,8 @@
+ 	struct weston_surface *background_surface;
+ 	struct weston_view *background_view;
+ 	struct wl_listener background_surface_listener;
++
++	struct weston_curtain *fallback;
+ };
+ 
+ struct weston_desktop;
+@@ -305,6 +308,7 @@
+ 		struct weston_view_animation *animation;
+ 		enum fade_type type;
+ 		struct wl_event_source *startup_timer;
++		struct wl_event_source *startup_idle;
+ 	} fade;
+ 
+ 	bool allow_zap;
+--- a/libweston/animation.c
++++ b/libweston/animation.c
+@@ -22,6 +22,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Finish view animations when an output goes away. */
+ 
+ #include "config.h"
+ 
+@@ -144,6 +145,9 @@
+ WL_EXPORT void
+ weston_view_animation_destroy(struct weston_view_animation *animation)
+ {
++	if (animation->idle_destroy_source)
++		wl_event_source_remove(animation->idle_destroy_source);
++
+ 	wl_list_remove(&animation->animation.link);
+ 	wl_list_remove(&animation->listener.link);
+ 	weston_view_remove_transform(animation->view, &animation->transform);
+@@ -161,9 +165,6 @@
+ 		container_of(listener,
+ 			     struct weston_view_animation, listener);
+ 
+-	if (animation->idle_destroy_source)
+-		wl_event_source_remove(animation->idle_destroy_source);
+-
+ 	weston_view_animation_destroy(animation);
+ }
+ 
+@@ -172,6 +173,7 @@
+ {
+ 	struct weston_view_animation *animation = data;
+ 
++	animation->idle_destroy_source = NULL;
+ 	weston_view_animation_destroy(animation);
+ }
+ 
+@@ -239,6 +241,32 @@
+ 		weston_compositor_schedule_repaint(compositor);
+ }
+ 
++void
++weston_output_finish_animations(struct weston_output *output)
++{
++	struct weston_animation *base;
++	struct weston_output *other;
++
++	while (!wl_list_empty(&output->animation_list)) {
++		base = wl_container_of(output->animation_list.next, base, link);
++		if (base->frame == weston_view_animation_frame) {
++			weston_view_animation_destroy(container_of(base,
++						struct weston_view_animation, animation));
++			continue;
++		}
++
++		wl_list_remove(&base->link);
++		wl_list_init(&base->link);
++		wl_list_for_each(other, &output->compositor->output_list, link) {
++			if (other == output || !other->enabled || other->destroying)
++				continue;
++			wl_list_insert(&other->animation_list, &base->link);
++			weston_output_schedule_repaint(other);
++			break;
++		}
++	}
++}
++
+ static struct weston_view_animation *
+ weston_view_animation_create(struct weston_view *view,
+ 			     float start, float stop,
+@@ -271,7 +299,7 @@
+ 	animation->listener.notify = handle_animation_view_destroy;
+ 	wl_signal_add(&view->destroy_signal, &animation->listener);
+ 
+-	if (view->output) {
++	if (view->output && view->output->enabled && !view->output->destroying) {
+ 		wl_list_insert(&view->output->animation_list,
+ 			       &animation->animation.link);
+ 	} else {
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -1663,9 +1663,9 @@
+ 		container_of(listener,
+ 		     struct weston_view, output_destroy_listener);
+ 
+-	view->output = NULL;
+-	view->surface->output = NULL;
+-	view->output_destroy_listener.notify = NULL;
++	weston_view_set_output(view, NULL);
++	if (view->surface->output == data)
++		view->surface->output = NULL;
+ }
+ 
+ /** Set the primary output of the view
+@@ -8233,6 +8233,7 @@
+ 	assert(output->destroying);
+ 	assert(output->enabled);
+ 
++	weston_output_finish_animations(output);
+ 	weston_plane_release(&output->primary_plane);
+ 
+ 	if (output->idle_repaint_source) {
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -398,6 +398,9 @@
+ /* weston_output */
+ 
+ void
++weston_output_finish_animations(struct weston_output *output);
++
++void
+ weston_output_disable_planes_incr(struct weston_output *output);
+ 
+ void

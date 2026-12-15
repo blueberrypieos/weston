@@ -1,0 +1,881 @@
+Description: Track IOSurface buffers and queue synchronized surface updates
+ Generate the PIE protocol bindings and build the buffer implementation.
+ Check each queued child on its current output at presentation time.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -24,6 +24,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Declare IOSurface, subsurface commit, display and input state. */
+ 
+ #ifndef _WAYLAND_SYSTEM_COMPOSITOR_H_
+ #define _WAYLAND_SYSTEM_COMPOSITOR_H_
+@@ -102,6 +103,16 @@
+ struct weston_output_color_outcome;
+ struct weston_tearing_control;
+ struct di_info;
++struct pie_iosurface_buffer;
++
++enum weston_iosurface_scanout {
++	WESTON_IOSURFACE_SCANOUT_AUTO = 0,
++	WESTON_IOSURFACE_SCANOUT_ALWAYS,
++	WESTON_IOSURFACE_SCANOUT_NEVER,
++};
++struct pie_timeline;
++struct pie_iosurface_feedback;
++struct weston_transaction_queue;
+ 
+ enum weston_keyboard_modifier {
+ 	MODIFIER_CTRL = (1 << 0),
+@@ -1673,6 +1684,7 @@
+ 	WESTON_BUFFER_DMABUF,
+ 	WESTON_BUFFER_RENDERER_OPAQUE,
+ 	WESTON_BUFFER_SOLID,
++	WESTON_BUFFER_IOSURFACE,
+ };
+ 
+ struct weston_buffer {
+@@ -1687,6 +1699,7 @@
+ 		void *dmabuf;
+ 		void *legacy_buffer;
+ 		struct weston_solid_buffer_values solid;
++		struct pie_iosurface_buffer *iosurface;
+ 	};
+ 
+ 	int32_t width, height;
+@@ -1954,6 +1967,11 @@
+ 	/* zwp_surface_synchronization_v1.set_acquire_fence */
+ 	int acquire_fence_fd;
+ 
++	struct pie_timeline *acquire_timeline;
++	uint64_t acquire_point;
++	struct pie_timeline *release_timeline;
++	uint64_t release_point;
++
+ 	/* zwp_surface_synchronization_v1.get_release */
+ 	struct weston_buffer_release_reference buffer_release_ref;
+ 
+@@ -2135,6 +2153,21 @@
+ 	int acquire_fence_fd;
+ 	struct weston_buffer_release_reference buffer_release_ref;
+ 
++	struct wl_resource *iosurface_sync_resource;
++	struct pie_timeline *acquire_timeline;
++	uint64_t acquire_point;
++	struct pie_timeline *release_timeline;
++	uint64_t release_point;
++
++	uint64_t iosurface_commit_serial;
++
++	uint64_t iosurface_applied_gpu;
++
++	struct pie_iosurface_feedback *iosurface_feedback;
++
++	struct wl_list transaction_updates;
++	unsigned int transaction_count;
++
+ 	struct weston_dmabuf_feedback *dmabuf_feedback;
+ 
+ 	enum weston_hdcp_protection desired_protection;
+@@ -2214,11 +2247,13 @@
+ 
+ 	bool synchronized;
+ 	bool effectively_synchronized;
++	bool cached_commit;
+ 
+ 	/* Used for constructing the view tree */
+ 	struct wl_list unused_views;
+ 
+ 	struct weston_log_pacer subsurface_offset_pacer;
++	struct weston_coord_surface pending_position;
+ };
+ 
+ struct protected_surface {
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -89,6 +89,9 @@
+ #include "id-number-allocator.h"
+ #include "output-capture.h"
+ #include "pixman-renderer.h"
++#ifdef HAVE_PIE_IOSURFACE
++#include "iosurface-buffer.h"
++#endif
+ #include "renderer-gl/gl-renderer.h"
+ #include "weston-trace.h"
+ #include "renderer-vulkan/vulkan-renderer.h"
+@@ -2924,6 +2927,9 @@
+ 		weston_pointer_constraint_destroy(constraint);
+ 
+ 	fd_clear(&surface->acquire_fence_fd);
++#ifdef HAVE_PIE_IOSURFACE
++	pie_iosurface_surface_fini(surface);
++#endif
+ 
+ 	weston_color_profile_unref(surface->color_profile);
+ 	weston_color_profile_unref(surface->preferred_color_profile);
+@@ -2971,6 +2977,10 @@
+ 					  NULL);
+ 	}
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	pie_iosurface_surface_resource_destroyed(surface);
++#endif
++
+ 	weston_surface_unref(surface);
+ }
+ 
+@@ -2982,6 +2992,10 @@
+ 	assert(buffer->passive_count == 0);
+ 
+ 	wl_signal_emit_mutable(&buffer->destroy_signal, buffer);
++#ifdef HAVE_PIE_IOSURFACE
++	if (buffer->type == WESTON_BUFFER_IOSURFACE)
++		pie_iosurface_buffer_unref(buffer->iosurface);
++#endif
+ 	free(buffer->format_modifier_name);
+ 	free(buffer);
+ }
+@@ -3010,6 +3024,8 @@
+ 	case WESTON_BUFFER_RENDERER_OPAQUE:
+ 		buffer->legacy_buffer = NULL;
+ 		break;
++	case WESTON_BUFFER_IOSURFACE:
++		break;
+ 	}
+ 
+ 	if (buffer->busy_count + buffer->passive_count > 0)
+@@ -3027,6 +3043,9 @@
+ 	struct linux_dmabuf_buffer *dmabuf;
+ 	struct wl_listener *listener;
+ 	struct weston_solid_buffer_values *solid;
++#ifdef HAVE_PIE_IOSURFACE
++	struct pie_iosurface_buffer *iosurface;
++#endif
+ 
+ 	listener = wl_resource_get_destroy_listener(resource,
+ 						    weston_buffer_destroy_handler);
+@@ -3088,6 +3107,20 @@
+ 				pixel_format_get_info(DRM_FORMAT_ARGB8888);
+ 		}
+ 		buffer->format_modifier = DRM_FORMAT_MOD_LINEAR;
++#ifdef HAVE_PIE_IOSURFACE
++	} else if ((iosurface = pie_iosurface_buffer_get(buffer->resource))) {
++		buffer->type = WESTON_BUFFER_IOSURFACE;
++		buffer->iosurface = iosurface;
++		buffer->width = iosurface->width;
++		buffer->height = iosurface->height;
++		buffer->stride = iosurface->stride;
++		buffer->pixel_format = pixel_format_get_info(iosurface->format);
++		buffer->format_modifier = iosurface->modifier;
++		buffer->buffer_origin = ORIGIN_TOP_LEFT;
++		if (!buffer->pixel_format)
++			goto fail;
++		iosurface->refs++;
++#endif
+ 	} else {
+ 		/* Only taken for legacy EGL buffers */
+ 		if (!ec->renderer->fill_buffer_info ||
+@@ -5331,6 +5364,11 @@
+ 	if (!weston_surface_check_pending_color_representation_valid(surface))
+ 		return;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (!pie_iosurface_validate_commit(surface))
++		return;
++#endif
++
+ 	weston_surface_commit(surface);
+ }
+ 
+@@ -5801,7 +5839,11 @@
+ 
+ 	assert(sub->parent);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	sub->pending_position = weston_coord_surface(x, y, sub->parent);
++#else
+ 	sub->position.offset = weston_coord_surface(x, y, sub->parent);
++#endif
+ 	sub->position.changed = true;
+ 	sub->parent->pending.status |= WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG;
+ }
+@@ -5915,6 +5957,9 @@
+ static void
+ weston_subsurface_unlink_parent(struct weston_subsurface *sub)
+ {
++#ifdef HAVE_PIE_IOSURFACE
++	weston_subsurface_cancel_updates(sub);
++#endif
+ 	wl_list_remove(&sub->parent_link);
+ 	wl_list_remove(&sub->parent_link_pending);
+ 	wl_list_remove(&sub->parent_destroy_listener.link);
+@@ -9879,6 +9924,9 @@
+ 		fputs("\t\tEGL buffer:\n"
+ 		      "\t\t\t[format may be inaccurate]\n", fp);
+ 		break;
++	case WESTON_BUFFER_IOSURFACE:
++		fputs("\t\tIOSurface buffer\n", fp);
++		break;
+ 	}
+ 
+ 	if (buffer->busy_count > 0) {
+@@ -11080,6 +11128,9 @@
+ 	weston_compositor_xkb_destroy(compositor);
+ 
+ 	weston_compositor_shutdown_backends(compositor);
++#ifdef HAVE_PIE_IOSURFACE
++	pie_iosurface_shutdown(compositor);
++#endif
+ 
+ 	weston_compositor_shutdown(compositor);
+ 
+@@ -11259,9 +11310,11 @@
+ 		ret = -1;
+ 	}
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ 	if (compositor->renderer->import_dmabuf)
+ 		if (linux_dmabuf_setup(compositor) < 0)
+ 			weston_log("Error: dmabuf protocol setup failed.\n");
++#endif
+ 
+ 	return ret;
+ }
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -131,10 +131,24 @@
+ 	config_h.set('HAVE_PERFETTO', '1')
+ endif
+ 
++if is_darwin
++	config_h.set('HAVE_PIE_IOSURFACE', '1')
++	srcs_libweston += [
++		'../debian/src/libweston/iosurface-buffer.c',
++		pie_iosurface_v1_protocol_c,
++		pie_iosurface_v1_server_protocol_h,
++	]
++	deps_libweston += [
++		dependency('IOSurface'),
++		declare_dependency(link_args: [ '-framework', 'CoreFoundation', '-lbsm' ]),
++	]
++endif
++
++libweston_inc = include_directories('.', '../debian/src/libweston')
+ lib_weston = shared_library(
+ 	'weston-@0@'.format(libweston_major),
+ 	srcs_libweston,
+-	include_directories: common_inc,
++	include_directories: common_inc + [ libweston_inc ],
+ 	install: true,
+ 	cpp_args: '-std=c++17',
+ 	version: '0.0.@0@'.format(libweston_revision),
+@@ -153,7 +167,7 @@
+ # For internal users, like the backends.
+ dep_libweston_private = declare_dependency(
+ 	link_with: lib_weston,
+-	include_directories: [ include_directories('.'), public_inc ],
++	include_directories: [ libweston_inc, public_inc ],
+ 	dependencies: deps_for_libweston_users
+ )
+ 
+@@ -166,7 +180,7 @@
+ 	dep_libweston_private_h_deps += d.partial_dependency(compile_args: true)
+ endforeach
+ dep_libweston_private_h = declare_dependency(
+-	include_directories: [ include_directories('.'), public_inc ],
++	include_directories: [ libweston_inc, public_inc ],
+ 	dependencies: dep_libweston_private_h_deps
+ )
+ 
+--- a/libweston/surface-state.c
++++ b/libweston/surface-state.c
+@@ -33,6 +33,9 @@
+ #include <libweston/commit-timing.h>
+ #include <libweston/fifo.h>
+ #include "libweston-internal.h"
++#ifdef HAVE_PIE_IOSURFACE
++#include "iosurface-buffer.h"
++#endif
+ 
+ #include "backend.h"
+ #include "color-representation.h"
+@@ -81,7 +84,21 @@
+ 	struct wl_list content_update_list; /* weston_content_update::link */
+ };
+ 
++#ifdef HAVE_PIE_IOSURFACE
++struct weston_subsurface_config {
++	struct weston_subsurface *sub;
++	struct weston_coord_surface position;
++	bool moved;
++};
++#endif
++
+ struct weston_content_update {
++#ifdef HAVE_PIE_IOSURFACE
++	struct wl_list surface_link;
++	bool synchronized;
++	struct weston_subsurface_config *order;
++	unsigned int count;
++#endif
+ 	struct weston_transaction *transaction;
+ 	struct weston_surface *surface;
+ 	struct weston_surface_state state;
+@@ -151,6 +168,11 @@
+ 
+ 	state->acquire_fence_fd = -1;
+ 
++	state->acquire_timeline = NULL;
++	state->acquire_point = 0;
++	state->release_timeline = NULL;
++	state->release_point = 0;
++
+ 	state->desired_protection = WESTON_HDCP_DISABLE;
+ 	state->protection_mode = WESTON_SURFACE_PROTECTION_MODE_RELAXED;
+ 
+@@ -193,6 +215,9 @@
+ 
+ 	fd_clear(&state->acquire_fence_fd);
+ 	weston_buffer_release_reference(&state->buffer_release_ref, NULL);
++#ifdef HAVE_PIE_IOSURFACE
++	pie_iosurface_state_fini(state);
++#endif
+ 
+ 	weston_color_profile_unref(state->color_profile);
+ 	state->color_profile = NULL;
+@@ -282,6 +307,49 @@
+ 	return status;
+ }
+ 
++#ifdef HAVE_PIE_IOSURFACE
++static void
++capture_subsurface_config(struct weston_content_update *cu)
++{
++	struct weston_subsurface *sub;
++	struct wl_list *order = &cu->surface->subsurface_list_pending;
++
++	if (!(cu->state.status & WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG) ||
++	    wl_list_empty(order))
++		return;
++	cu->order = xzalloc(wl_list_length(order) * sizeof *cu->order);
++	wl_list_for_each(sub, order, parent_link_pending) {
++		struct weston_subsurface_config *config = &cu->order[cu->count++];
++		config->sub = sub;
++		config->moved = sub->position.changed;
++		config->position = sub->pending_position;
++		sub->position.changed = false;
++	}
++}
++
++static void
++apply_subsurface_config(struct weston_content_update *cu)
++{
++	for (unsigned int i = 0; i < cu->count; i++) {
++		struct weston_subsurface_config *config = &cu->order[i];
++		struct weston_subsurface *sub = config->sub;
++		struct weston_view *view;
++
++		if (!sub)
++			continue;
++		wl_list_remove(&sub->parent_link);
++		wl_list_insert(cu->surface->subsurface_list.prev, &sub->parent_link);
++		if (config->moved)
++			sub->position.offset = config->position;
++		wl_list_for_each(view, &sub->surface->views, surface_link) {
++			weston_view_geometry_dirty(view);
++			if (config->moved)
++				weston_view_set_rel_position(view, config->position);
++		}
++	}
++}
++#endif
++
+ static void
+ weston_surface_apply_subsurface_order(struct weston_surface *surface)
+ {
+@@ -376,7 +444,8 @@
+ 
+ static enum weston_surface_status
+ weston_surface_apply_state(struct weston_surface *surface,
+-			   struct weston_surface_state *state)
++			   struct weston_surface_state *state,
++			   struct weston_content_update *cu)
+ {
+ 	WESTON_TRACE_ANNOTATE_FUNC(("surface state flow", &state->flow));
+ 	struct weston_view *view;
+@@ -409,6 +478,10 @@
+ 		/* zwp_surface_synchronization_v1.get_release */
+ 		weston_buffer_release_move(&surface->buffer_release_ref,
+ 					   &state->buffer_release_ref);
++#ifdef HAVE_PIE_IOSURFACE
++
++		pie_iosurface_surface_apply(surface, state);
++#endif
+ 
+ 		status |= weston_surface_attach(surface, state, status);
+ 	} else if (status & WESTON_SURFACE_DIRTY_SIZE && surface->buffer_ref.buffer) {
+@@ -533,8 +606,14 @@
+ 
+ 	wl_signal_emit(&surface->commit_signal, surface);
+ 
+-	if (status & WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG)
+-		weston_surface_apply_subsurface_order(surface);
++	if (status & WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG) {
++#ifdef HAVE_PIE_IOSURFACE
++		if (cu)
++			apply_subsurface_config(cu);
++		else
++#endif
++			weston_surface_apply_subsurface_order(surface);
++	}
+ 
+ 	/* Surface is now quiescent */
+ 	surface->is_unmapping = false;
+@@ -578,20 +657,32 @@
+ }
+ 
+ static void
+-weston_subsurface_parent_apply(struct weston_subsurface *sub)
++weston_subsurface_apply_position(struct weston_subsurface *sub)
+ {
+ 	struct weston_view *view;
+ 
+ 	if (sub->position.changed) {
++#ifdef HAVE_PIE_IOSURFACE
++		sub->position.offset = sub->pending_position;
++#endif
+ 		wl_list_for_each(view, &sub->surface->views, surface_link)
+ 			weston_view_set_rel_position(view,
+ 						     sub->position.offset);
+ 
+ 		sub->position.changed = false;
+ 	}
++}
+ 
+-	if (sub->effectively_synchronized)
++static void
++weston_subsurface_parent_apply(struct weston_subsurface *sub)
++{
++	weston_subsurface_apply_position(sub);
++	if (sub->effectively_synchronized) {
++#ifdef HAVE_PIE_IOSURFACE
++		sub->cached_commit = false;
++#endif
+ 		weston_surface_apply(sub->surface, &sub->cached);
++	}
+ }
+ 
+ 
+@@ -633,7 +724,7 @@
+ 	struct weston_subsurface *sub;
+ 	enum weston_surface_status status;
+ 
+-	status = weston_surface_apply_state(surface, state);
++	status = weston_surface_apply_state(surface, state, NULL);
+ 
+ 	weston_surface_schedule_repaint(surface, status);
+ 
+@@ -692,6 +783,10 @@
+ 		/* zwp_surface_synchronization_v1.get_release */
+ 		weston_buffer_release_move(&dst->buffer_release_ref,
+ 					   &src->buffer_release_ref);
++#ifdef HAVE_PIE_IOSURFACE
++
++		pie_iosurface_state_move(dst, src);
++#endif
+ 	}
+ 	dst->desired_protection = src->desired_protection;
+ 	dst->protection_mode = src->protection_mode;
+@@ -740,6 +835,15 @@
+ weston_surface_find_parent_transaction_queue(struct weston_compositor *comp,
+ 					     struct weston_surface *surface)
+ {
++#ifdef HAVE_PIE_IOSURFACE
++
++	struct weston_content_update *last;
++
++	if (!surface->transaction_count)
++		return NULL;
++	last = wl_container_of(surface->transaction_updates.prev, last, surface_link);
++	return last->transaction->queue;
++#else
+ 	struct weston_transaction_queue *tq;
+ 	struct weston_transaction *tr;
+ 	struct weston_content_update *cu;
+@@ -753,11 +857,17 @@
+ 	}
+ 
+ 	return NULL;
++#endif
+ }
+ 
+ static void
+ weston_content_update_fini(struct weston_content_update *cu)
+ {
++#ifdef HAVE_PIE_IOSURFACE
++	free(cu->order);
++	cu->surface->transaction_count--;
++	wl_list_remove(&cu->surface_link);
++#endif
+ 	wl_list_remove(&cu->link);
+ 	weston_surface_state_fini(&cu->state);
+ 	wl_list_remove(&cu->surface_destroy_listener.link);
+@@ -773,6 +883,14 @@
+ 	struct weston_transaction *tr = cu->transaction;
+ 	struct weston_transaction_queue *tq = tr->queue;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (!cu->synchronized) {
++		struct weston_content_update *child, *next;
++		wl_list_for_each_safe(child, next, &tr->content_update_list, link)
++			if (child != cu)
++				weston_content_update_fini(child);
++	}
++#endif
+ 	weston_content_update_fini(cu);
+ 
+ 	/* If we were the last update in the transaction, remove it */
+@@ -788,6 +906,59 @@
+ 	}
+ }
+ 
++#ifdef HAVE_PIE_IOSURFACE
++static void
++cancel_captured_tree(struct weston_subsurface *removed, struct weston_surface *surface)
++{
++	struct weston_content_update *cu, *next;
++	struct weston_subsurface *child;
++
++	if (surface->transaction_count) {
++		wl_list_for_each_safe(cu, next, &surface->transaction_updates, surface_link) {
++			struct weston_content_update *root;
++			struct weston_surface *ancestor = surface;
++
++			if (!cu->synchronized)
++				continue;
++			root = wl_container_of(cu->transaction->content_update_list.next, root, link);
++			while (ancestor && ancestor != root->surface) {
++				struct weston_subsurface *sub = weston_surface_to_subsurface(ancestor);
++
++				if (!sub)
++					break;
++				if (sub == removed) {
++					weston_content_update_fini(cu);
++					pie_iosurface_check_later();
++					break;
++				}
++				ancestor = sub->parent;
++			}
++		}
++	}
++	wl_list_for_each(child, &surface->subsurface_list, parent_link)
++		if (child->surface != surface)
++			cancel_captured_tree(removed, child->surface);
++}
++
++void
++weston_subsurface_cancel_updates(struct weston_subsurface *sub)
++{
++	struct weston_content_update *cu;
++	struct weston_surface *parent = sub->parent;
++
++	if (parent->transaction_count) {
++		wl_list_for_each(cu, &parent->transaction_updates, surface_link)
++			for (unsigned int i = 0; i < cu->count; i++)
++				if (cu->order[i].sub == sub)
++					cu->order[i].sub = NULL;
++	}
++	cancel_captured_tree(sub, sub->surface);
++}
++
++static void
++capture_synced_children(struct weston_transaction *tr, struct weston_surface *surface);
++#endif
++
+ static void
+ weston_transaction_add_content_update(struct weston_transaction *tr,
+ 				      struct weston_surface *surface,
+@@ -813,9 +984,36 @@
+ 	cu->state.flow.id = state->flow.id;
+ 	weston_surface_state_merge_from(&cu->state, state, surface);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	cu->synchronized = !wl_list_empty(&tr->content_update_list);
++	wl_list_insert(tr->content_update_list.prev, &cu->link);
++
++	capture_subsurface_config(cu);
++	capture_synced_children(tr, surface);
++#else
+ 	wl_list_insert(&tr->content_update_list, &cu->link);
++#endif
+ }
+ 
++#ifdef HAVE_PIE_IOSURFACE
++static void
++capture_synced_children(struct weston_transaction *tr, struct weston_surface *surface)
++{
++	struct weston_subsurface *child;
++
++	wl_list_for_each(child, &surface->subsurface_list, parent_link) {
++		if (child->surface == surface || !child->effectively_synchronized)
++			continue;
++		if (child->cached_commit) {
++			child->cached_commit = false;
++			weston_transaction_add_content_update(tr, child->surface, &child->cached);
++		} else {
++			capture_synced_children(tr, child->surface);
++		}
++	}
++}
++#endif
++
+ static void
+ weston_surface_create_transaction(struct weston_compositor *comp,
+ 				  struct weston_surface *surface,
+@@ -836,6 +1034,15 @@
+ 
+ 	/* Figure out if we need to be blocked behind an existing transaction */
+ 	parent = weston_surface_find_parent_transaction_queue(comp, surface);
++#ifdef HAVE_PIE_IOSURFACE
++	if (parent) {
++		struct weston_content_update *last;
++
++		last = wl_container_of(surface->transaction_updates.prev, last, surface_link);
++		if (last->synchronized)
++			parent = NULL;
++	}
++#endif
+ 	if (!parent) {
+ 		/* We weren't blocked by any existing transactions, so set up
+ 		 * a new list so content updates for this surface can block
+@@ -848,11 +1055,68 @@
+ 	}
+ 	tr->queue = parent;
+ 	wl_list_insert(parent->transaction_list.prev, &tr->link);
++#ifdef HAVE_PIE_IOSURFACE
++	struct weston_content_update *cu;
++	wl_list_for_each(cu, &tr->content_update_list, link) {
++		struct wl_list *updates = &cu->surface->transaction_updates;
++
++		if (!cu->surface->transaction_count++)
++			wl_list_init(updates);
++		wl_list_insert(updates->prev, &cu->surface_link);
++	}
++#endif
+ 
+ 	if (need_schedule)
+ 		weston_repaint_timer_arm(comp);
+ }
+ 
++#ifdef HAVE_PIE_IOSURFACE
++
++#define WESTON_SURFACE_MAX_QUEUED_COMMITS	128
++
++static bool
++weston_surface_queue_full(struct weston_surface *surface, bool consumes)
++{
++	struct weston_subsurface *child;
++
++	wl_list_for_each(child, &surface->subsurface_list, parent_link)
++		if (child->surface != surface && child->effectively_synchronized &&
++		    weston_surface_queue_full(child->surface, child->cached_commit))
++			return true;
++	if (!consumes || surface->transaction_count < WESTON_SURFACE_MAX_QUEUED_COMMITS)
++		return false;
++	if (surface->resource)
++		wl_client_post_implementation_error(
++			wl_resource_get_client(surface->resource),
++			"wl_surface@%u: more than %u commits waiting to be applied",
++			wl_resource_get_id(surface->resource),
++			WESTON_SURFACE_MAX_QUEUED_COMMITS);
++	return true;
++}
++
++static bool
++weston_surface_synced_children_ready(struct weston_surface *surface)
++{
++	struct weston_subsurface *child;
++
++	wl_list_for_each(child, &surface->subsurface_list, parent_link) {
++		if (child->surface == surface ||
++		    !child->effectively_synchronized)
++			continue;
++		if (child->surface->transaction_count) {
++			pie_iosurface_check_later();
++			return false;
++		}
++		if (!weston_fifo_surface_state_ready(child->surface, &child->cached) ||
++		    !weston_commit_timing_surface_state_ready(child->surface, &child->cached) ||
++		    !pie_iosurface_state_ready(child->surface, &child->cached) ||
++		    !weston_surface_synced_children_ready(child->surface))
++			return false;
++	}
++	return true;
++}
++#endif
++
+ static bool
+ weston_surface_state_ready(struct weston_surface *surface,
+ 			   struct weston_surface_state *state)
+@@ -863,6 +1127,13 @@
+ 	if (!weston_commit_timing_surface_state_ready(surface, state))
+ 		return false;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++
++	if (!pie_iosurface_state_ready(surface, state) ||
++	    !weston_surface_synced_children_ready(surface))
++		return false;
++#endif
++
+ 	return true;
+ }
+ 
+@@ -876,9 +1147,28 @@
+ 	struct weston_transaction_queue *tq;
+ 
+ 	if (sub) {
++#ifdef HAVE_PIE_IOSURFACE
++		if (sub->cached_commit && !(state->status & WESTON_SURFACE_DIRTY_BUFFER)) {
++			struct weston_surface_state *cached = &sub->cached;
++			const struct timespec *old = &cached->update_time.time;
++			const struct timespec *next = &state->update_time.time;
++
++			state->fifo_barrier |= cached->fifo_barrier;
++			state->fifo_wait |= cached->fifo_wait;
++			if (cached->update_time.valid &&
++			    (!state->update_time.valid ||
++			     old->tv_sec > next->tv_sec ||
++			     (old->tv_sec == next->tv_sec &&
++			      old->tv_nsec > next->tv_nsec)))
++				state->update_time = cached->update_time;
++		}
++#endif
+ 		weston_surface_state_merge_from(&sub->cached,
+ 						state,
+ 						surface);
++#ifdef HAVE_PIE_IOSURFACE
++		sub->cached_commit = sub->effectively_synchronized;
++#endif
+ 		if (sub->effectively_synchronized)
+ 			return;
+ 
+@@ -895,6 +1185,10 @@
+ 	 */
+ 	tq = weston_surface_find_parent_transaction_queue(comp, surface);
+ 	if (tq || !weston_surface_state_ready(surface, state)) {
++#ifdef HAVE_PIE_IOSURFACE
++		if (weston_surface_queue_full(surface, true))
++			return;
++#endif
+ 		weston_surface_create_transaction(comp, surface, state);
+ 		return;
+ 	}
+@@ -974,8 +1268,24 @@
+ 	weston_subsurface_update_effectively_synchronized(sub);
+ 
+ 	/* If sub became effectively desynchronized, flush */
+-	if (old_e_sync && !sub->effectively_synchronized)
++	if (old_e_sync && !sub->effectively_synchronized) {
++#ifdef HAVE_PIE_IOSURFACE
++
++		struct weston_compositor *comp = sub->surface->compositor;
++
++		if (!sub->cached_commit)
++			return;
++		sub->cached_commit = false;
++		if (weston_surface_find_parent_transaction_queue(comp, sub->surface) ||
++		    !weston_surface_state_ready(sub->surface, &sub->cached)) {
++			if (!weston_surface_queue_full(sub->surface, true))
++				weston_surface_create_transaction(comp, sub->surface,
++								  &sub->cached);
++			return;
++		}
++#endif
+ 		weston_surface_apply(sub->surface, &sub->cached);
++	}
+ }
+ 
+ static void
+@@ -987,7 +1297,14 @@
+ 	wl_list_remove(&transaction->link);
+ 
+ 	wl_list_for_each_safe(cu, tmp, &transaction->content_update_list, link) {
++#ifdef HAVE_PIE_IOSURFACE
++		enum weston_surface_status status =
++			weston_surface_apply_state(cu->surface, &cu->state, cu);
++
++		weston_surface_schedule_repaint(cu->surface, status);
++#else
+ 		weston_surface_apply(cu->surface, &cu->state);
++#endif
+ 		weston_content_update_fini(cu);
+ 	}
+ 
+@@ -999,15 +1316,34 @@
+ {
+ 	WESTON_TRACE_ANNOTATE_FUNC(("transaction flow", &transaction->flow));
+ 	struct weston_content_update *cu;
++	bool ready = true;
+ 
+ 	/* Every content update within the transaction must be ready
+ 	 * for the transaction to be applied.
+ 	 */
+-	wl_list_for_each(cu, &transaction->content_update_list, link)
++	wl_list_for_each(cu, &transaction->content_update_list, link) {
++#ifdef HAVE_PIE_IOSURFACE
++		if (cu->synchronized)
++			cu->state.update_time.satisfied = false;
++		if (!weston_commit_timing_surface_state_ready(cu->surface, &cu->state))
++			ready = false;
++		if (!ready)
++			continue;
++		if (cu->surface->transaction_updates.next != &cu->surface_link) {
++			pie_iosurface_check_later();
++			ready = false;
++			continue;
++		}
++		if (!weston_fifo_surface_state_ready(cu->surface, &cu->state) ||
++		    !pie_iosurface_state_ready(cu->surface, &cu->state))
++			ready = false;
++#else
+ 		if (!weston_surface_state_ready(cu->surface, &cu->state))
+ 			return false;
++#endif
++	}
+ 
+-	return true;
++	return ready;
+ }
+ 
+ void
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -50,6 +50,12 @@
+ 	[ 'xwayland-shell', 'staging', 'v1' ],
+ ]
+ 
++if is_darwin
++	dep_pie = dependency('pie-wayland-protocols', version: '>= 1', native: false)
++	dir_pie = dep_pie.get_variable(pkgconfig: 'pkgdatadir') / 'pie'
++	generated_protocols += [ [ 'pie-iosurface-v1', 'pie' ] ]
++endif
++
+ foreach proto: generated_protocols
+ 	proto_name = proto[0]
+ 	if proto[1] == 'internal'
+@@ -64,6 +70,9 @@
+ 	elif proto[1] == 'staging'
+ 		base_file = '@0@-@1@'.format(proto_name, proto[2])
+ 		xml_path = dir_wp_base / 'staging' / proto_name / (base_file + '.xml')
++	elif proto[1] == 'pie'
++		base_file = proto_name
++		xml_path = dir_pie / (base_file + '.xml')
+ 	endif
+ 
+ 	foreach output_type: [ 'client-header', 'server-header', 'private-code' ]

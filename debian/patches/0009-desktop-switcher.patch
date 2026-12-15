@@ -1,0 +1,402 @@
+Description: Select and activate windows with the gamepad or keyboard
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -47,6 +47,9 @@
+ #include "shared/xalloc.h"
+ #include <libweston/shell-utils.h>
+ #include <libweston/desktop.h>
++#ifdef HAVE_PIE_INPUT
++#include <libweston/pie-input.h>
++#endif
+ 
+ #define DEFAULT_NUM_WORKSPACES 1
+ #define DEFAULT_WORKSPACE_CHANGE_ANIMATION_LENGTH 200
+@@ -368,6 +371,9 @@
+ 	shell->disallow_output_changed_move = disallow_output_changed_move;
+ 
+ 	shell->binding_modifier = weston_config_get_binding_modifier(config, MODIFIER_SUPER);
++#ifdef HAVE_PIE_INPUT
++	shell->compositor->pie_binding_modifier = shell->binding_modifier;
++#endif
+ 
+ 	weston_config_section_get_string(section, "animation", &s, "none");
+ 	shell->win_animation_type = get_animation_type(s);
+@@ -3440,6 +3446,8 @@
+ 	return NULL;
+ }
+ 
++static const struct weston_keyboard_grab_interface switcher_grab;
++
+ void
+ activate(struct desktop_shell *shell, struct weston_view *view,
+ 	 struct weston_seat *seat, uint32_t flags)
+@@ -3451,6 +3459,10 @@
+ 	struct weston_surface *old_es;
+ 	struct shell_surface *shsurf, *shsurf_child;
+ 	struct shell_seat *shseat = get_shell_seat(seat);
++	struct weston_keyboard *keyboard = weston_seat_get_keyboard(seat);
++
++	if (keyboard && keyboard->grab->interface == &switcher_grab)
++		return;
+ 
+ 	main_surface = weston_surface_get_main_surface(es);
+ 	shsurf = get_shell_surface(main_surface);
+@@ -3587,6 +3599,19 @@
+ }
+ 
+ static void
++cancel_switchers(struct desktop_shell *shell)
++{
++	struct shell_seat *shseat;
++
++	wl_list_for_each(shseat, &shell->seat_list, link) {
++		struct weston_keyboard *keyboard = weston_seat_get_keyboard(shseat->seat);
++
++		if (keyboard && keyboard->grab->interface == &switcher_grab)
++			keyboard->grab->interface->cancel(keyboard->grab);
++	}
++}
++
++static void
+ lock(struct desktop_shell *shell)
+ {
+ 	struct workspace *ws = get_current_workspace(shell);
+@@ -3596,6 +3621,7 @@
+ 		return;
+ 	}
+ 
++	cancel_switchers(shell);
+ 	shell->locked = true;
+ 
+ 	/* Hide all surfaces by removing the fullscreen, panel and
+@@ -4091,119 +4117,163 @@
+ 
+ struct switcher {
+ 	struct desktop_shell *shell;
+-	struct weston_view *current;
+-	struct wl_listener listener;
+ 	struct weston_keyboard_grab grab;
+-	struct wl_array minimized_array;
++	struct wl_list windows;
++	struct switcher_window *current, *original;
++	bool held_open;
+ };
+ 
+-static void
+-switcher_next(struct switcher *switcher)
+-{
++struct switcher_window {
++	struct wl_list link;
++	struct switcher *switcher;
+ 	struct weston_view *view;
+-	struct weston_view *first = NULL, *prev = NULL, *next = NULL;
+-	struct shell_surface *shsurf;
+-	struct workspace *ws = get_current_workspace(switcher->shell);
+-
+-	 /* temporary re-display minimized surfaces */
+-	struct weston_view *tmp;
+-	struct weston_view **minimized;
+-	wl_list_for_each_safe(view, tmp, &switcher->shell->minimized_layer.view_list.link, layer_link.link) {
+-		weston_view_move_to_layer(view, &ws->layer.view_list);
+-		minimized = wl_array_add(&switcher->minimized_array, sizeof *minimized);
+-		*minimized = view;
+-	}
+-
+-	wl_list_for_each(view, &ws->layer.view_list.link, layer_link.link) {
+-		shsurf = get_shell_surface(view->surface);
+-		if (shsurf) {
+-			if (first == NULL)
+-				first = view;
+-			if (prev == switcher->current)
+-				next = view;
+-			prev = view;
+-			weston_view_set_alpha(view, 0.25);
+-		}
+-
+-		if (is_black_surface_view(view, NULL))
+-			weston_view_set_alpha(view, 0.25);
+-	}
+-
+-	if (next == NULL)
+-		next = first;
+-
+-	if (next == NULL)
+-		return;
++	struct wl_listener unmap;
++	bool minimized;
++};
+ 
+-	wl_list_remove(&switcher->listener.link);
+-	wl_signal_add(&next->destroy_signal, &switcher->listener);
++static void
++switcher_select(struct switcher *switcher, struct wl_list *link)
++{
++	if (switcher->current)
++		weston_view_set_alpha(switcher->current->view, 0.25);
++	switcher->current = wl_container_of(link, switcher->current, link);
++	weston_view_set_alpha(switcher->current->view, 1.0);
++}
+ 
+-	switcher->current = next;
+-	wl_list_for_each(view, &next->surface->views, surface_link)
+-		weston_view_set_alpha(view, 1.0);
++static void
++switcher_next(struct switcher *switcher)
++{
++	struct wl_list *next = switcher->current->link.next;
+ 
+-	shsurf = get_shell_surface(switcher->current->surface);
+-	if (shsurf && weston_desktop_surface_get_fullscreen(shsurf->desktop_surface))
+-		weston_view_set_alpha(shsurf->fullscreen.black_view->view, 1.0);
++	if (next == &switcher->windows)
++		next = next->next;
++	switcher_select(switcher, next);
+ }
+ 
+ static void
+-switcher_handle_view_destroy(struct wl_listener *listener, void *data)
++switcher_prev(struct switcher *switcher)
+ {
+-	struct switcher *switcher =
+-		container_of(listener, struct switcher, listener);
++	struct wl_list *prev = switcher->current->link.prev;
+ 
+-	switcher_next(switcher);
++	if (prev == &switcher->windows)
++		prev = prev->prev;
++	switcher_select(switcher, prev);
+ }
+ 
+ static void
+-switcher_destroy(struct switcher *switcher)
++switcher_destroy(struct switcher *switcher, bool confirm)
+ {
+-	struct weston_view *view;
+ 	struct weston_keyboard *keyboard = switcher->grab.keyboard;
+-	struct workspace *ws = get_current_workspace(switcher->shell);
+-
+-	wl_list_for_each(view, &ws->layer.view_list.link, layer_link.link) {
+-		if (is_focus_view(view))
+-			continue;
+-
+-		weston_view_set_alpha(view, 1.0);
++	struct desktop_shell *shell = switcher->shell;
++	struct switcher_window *window, *tmp;
++	struct switcher_window *chosen = confirm ? switcher->current : switcher->original;
++	struct weston_view *target = chosen ? chosen->view : NULL;
++
++	wl_list_for_each(window, &switcher->windows, link)
++		wl_list_remove(&window->unmap.link);
++	wl_list_for_each_safe(window, tmp, &switcher->windows, link) {
++		wl_list_remove(&window->link);
++		weston_view_set_alpha(window->view, 1.0);
++		if (window->minimized && window->view != target)
++			weston_view_move_to_layer(window->view,
++						  &shell->minimized_layer.view_list);
++		free(window);
+ 	}
+ 
+-	if (switcher->current && get_shell_surface(switcher->current->surface)) {
+-		activate(switcher->shell, switcher->current,
+-			 keyboard->seat,
+-			 WESTON_ACTIVATE_FLAG_CONFIGURE);
+-	}
+-
+-	wl_list_remove(&switcher->listener.link);
++#ifdef HAVE_PIE_INPUT
++	weston_pie_input_switcher(keyboard, NULL);
++#endif
+ 	weston_keyboard_end_grab(keyboard);
+ 	if (keyboard->input_method_resource)
+ 		keyboard->grab = &keyboard->input_method_grab;
+ 
+-	 /* re-hide surfaces that were temporary shown during the switch */
+-	struct weston_view **minimized;
+-	wl_array_for_each(minimized, &switcher->minimized_array) {
+-		/* with the exception of the current selected */
+-		if ((*minimized)->surface == switcher->current->surface)
+-			continue;
+-		weston_view_move_to_layer(*minimized,
+-					  &switcher->shell->minimized_layer.view_list);
++	if (!shell->compositor->shutting_down && target && get_shell_surface(target->surface))
++		activate(shell, target, keyboard->seat, WESTON_ACTIVATE_FLAG_CONFIGURE);
++	free(switcher);
++}
++
++static void
++switcher_handle_unmap(struct wl_listener *listener, void *data)
++{
++	struct switcher_window *window = wl_container_of(listener, window, unmap);
++	struct switcher *switcher = window->switcher;
++	bool selected = window == switcher->current;
++
++	wl_list_remove(&window->unmap.link);
++	wl_list_remove(&window->link);
++	weston_view_set_alpha(window->view, 1.0);
++	if (window == switcher->original) {
++		struct switcher_window *other;
++
++		switcher->original = NULL;
++		wl_list_for_each(other, &switcher->windows, link) {
++			if (!other->minimized) {
++				switcher->original = other;
++				break;
++			}
++		}
++	}
++	free(window);
++	if (selected) {
++		switcher->current = NULL;
++		switcher_destroy(switcher, false);
+ 	}
+-	wl_array_release(&switcher->minimized_array);
++}
+ 
+-	free(switcher);
++static void
++switcher_add(struct switcher *switcher, struct weston_view *view, bool minimized,
++	     struct weston_surface *focus)
++{
++	struct workspace *ws = get_current_workspace(switcher->shell);
++	struct switcher_window *window;
++	struct shell_surface *shsurf = get_shell_surface(view->surface);
++
++	if (!shsurf || shsurf->view != view)
++		return;
++
++	window = calloc(1, sizeof *window);
++	if (!window)
++		return;
++	window->switcher = switcher;
++	window->view = view;
++	window->minimized = minimized;
++	if (minimized)
++		weston_view_move_to_layer(view, &ws->layer.view_list);
++	wl_list_insert(minimized ? &switcher->windows : switcher->windows.prev,
++		       &window->link);
++	window->unmap.notify = switcher_handle_unmap;
++	wl_signal_add(&view->unmap_signal, &window->unmap);
++	if (view->surface == focus)
++		switcher->original = window;
++	weston_view_set_alpha(view, 0.25);
+ }
+ 
+ static void
+ switcher_key(struct weston_keyboard_grab *grab, const struct weston_key_event *key_event)
+ {
+ 	struct switcher *switcher = container_of(grab, struct switcher, grab);
+-	enum wl_keyboard_key_state state = key_event->key_state;
+-	uint32_t key = key_event->key;
+ 
+-	if (key == KEY_TAB && state == WL_KEYBOARD_KEY_STATE_PRESSED)
++	if (key_event->key_state != WL_KEYBOARD_KEY_STATE_PRESSED)
++		return;
++
++	switch (key_event->key) {
++	case KEY_TAB:
++	case KEY_RIGHT:
++	case KEY_DOWN:
+ 		switcher_next(switcher);
++		break;
++	case KEY_LEFT:
++	case KEY_UP:
++		switcher_prev(switcher);
++		break;
++	case KEY_ENTER:
++	case KEY_KPENTER:
++		switcher_destroy(switcher, true);
++		break;
++	case KEY_ESC:
++		switcher_destroy(switcher, false);
++		break;
++	}
+ }
+ 
+ static void
+@@ -4214,8 +4284,9 @@
+ 	struct switcher *switcher = container_of(grab, struct switcher, grab);
+ 	struct weston_seat *seat = grab->keyboard->seat;
+ 
+-	if ((seat->modifier_state & switcher->shell->binding_modifier) == 0)
+-		switcher_destroy(switcher);
++	if (!switcher->held_open &&
++	    (seat->modifier_state & switcher->shell->binding_modifier) == 0)
++		switcher_destroy(switcher, true);
+ }
+ 
+ static void
+@@ -4223,7 +4294,7 @@
+ {
+ 	struct switcher *switcher = container_of(grab, struct switcher, grab);
+ 
+-	switcher_destroy(switcher);
++	switcher_destroy(switcher, false);
+ }
+ 
+ static const struct weston_keyboard_grab_interface switcher_grab = {
+@@ -4237,23 +4308,45 @@
+ 		 uint32_t key, void *data)
+ {
+ 	struct desktop_shell *shell = data;
++	struct shell_seat *shseat = get_shell_seat(keyboard->seat);
++	struct workspace *ws = get_current_workspace(shell);
++	struct weston_view *view, *tmp;
+ 	struct switcher *switcher;
++	struct weston_surface *focus = keyboard->focus;
+ 
+-	switcher = malloc(sizeof *switcher);
++	if (shell->locked)
++		return;
++	switcher = calloc(1, sizeof *switcher);
+ 	if (!switcher)
+ 		return;
+ 
+ 	switcher->shell = shell;
+-	switcher->current = NULL;
+-	switcher->listener.notify = switcher_handle_view_destroy;
+-	wl_list_init(&switcher->listener.link);
+-	wl_array_init(&switcher->minimized_array);
++	wl_list_init(&switcher->windows);
++	lower_fullscreen_layer(shell, NULL);
++	wl_list_for_each(view, &ws->layer.view_list.link, layer_link.link)
++		switcher_add(switcher, view, false, focus);
++	wl_list_for_each_safe(view, tmp, &shell->minimized_layer.view_list.link, layer_link.link)
++		switcher_add(switcher, view, true, focus);
++
++	if (wl_list_empty(&switcher->windows)) {
++		free(switcher);
++		return;
++	}
+ 
+-	lower_fullscreen_layer(switcher->shell, NULL);
++	switcher_select(switcher, switcher->windows.next);
+ 	switcher->grab.interface = &switcher_grab;
++#ifdef HAVE_PIE_INPUT
++	switcher->held_open = weston_pie_input_switcher(keyboard, &switcher->grab);
++#endif
+ 	weston_keyboard_start_grab(keyboard, &switcher->grab);
++	if (shseat && shseat->focused_surface) {
++		struct shell_surface *active = get_shell_surface(shseat->focused_surface);
++
++		if (active)
++			shell_surface_deactivate(active);
++		shseat->focused_surface = NULL;
++	}
+ 	weston_keyboard_set_focus(keyboard, NULL);
+-	switcher_next(switcher);
+ }
+ 
+ static void
+@@ -4670,6 +4763,8 @@
+ 	struct shell_output *shell_output, *tmp;
+ 	struct shell_seat *shseat, *shseat_next;
+ 
++	cancel_switchers(shell);
++
+ 	/* Force state to unlocked so we don't try to fade */
+ 	shell->locked = false;
+ 

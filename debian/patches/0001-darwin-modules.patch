@@ -1,0 +1,211 @@
+Description: Set module suffixes and run paths on Darwin
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/desktop-shell/meson.build
++++ b/desktop-shell/meson.build
+@@ -21,9 +21,10 @@
+ 		include_directories: common_inc,
+ 		dependencies: deps_shell_desktop,
+ 		name_prefix: '',
++		name_suffix: plugin_suffix,
+ 		install: true,
+ 		install_dir: dir_module_weston,
+-		install_rpath: '$ORIGIN'
++		install_rpath: plugin_rpath
+ 	)
+ 	env_modmap += 'desktop-shell.so=@0@;'.format(plugin_shell_desktop.full_path())
+ endif
+--- a/frontend/meson.build
++++ b/frontend/meson.build
+@@ -80,6 +80,7 @@
+ 		include_directories: common_inc,
+ 		dependencies: [ dep_libweston_public, dep_libsystemd ],
+ 		name_prefix: '',
++		name_suffix: plugin_suffix,
+ 		install: true,
+ 		install_dir: dir_module_weston
+ 	)
+--- a/ivi-shell/meson.build
++++ b/ivi-shell/meson.build
+@@ -19,9 +19,10 @@
+ 			dep_libshared
+ 		],
+ 		name_prefix: '',
++		name_suffix: plugin_suffix,
+ 		install: true,
+ 		install_dir: dir_module_weston,
+-		install_rpath: '$ORIGIN'
++		install_rpath: plugin_rpath
+ 	)
+ 	env_modmap += 'ivi-shell.so=@0@;'.format(plugin_shell_ivi.full_path())
+ 
+@@ -42,9 +43,10 @@
+ 			dep_libshared
+ 		],
+ 		name_prefix: '',
++		name_suffix: plugin_suffix,
+ 		install: true,
+ 		install_dir: dir_module_weston,
+-		install_rpath: '$ORIGIN'
++		install_rpath: plugin_rpath
+ 	)
+ 	env_modmap += 'hmi-controller.so=@0@;'.format(plugin_ivi_hmi.full_path())
+ 
+--- a/kiosk-shell/meson.build
++++ b/kiosk-shell/meson.build
+@@ -17,9 +17,10 @@
+ 		include_directories: common_inc,
+ 		dependencies: deps_shell_kiosk,
+ 		name_prefix: '',
++		name_suffix: plugin_suffix,
+ 		install: true,
+ 		install_dir: dir_module_weston,
+-		install_rpath: '$ORIGIN'
++		install_rpath: plugin_rpath
+ 	)
+ 	env_modmap += 'kiosk-shell.so=@0@;'.format(plugin_shell_kiosk.full_path())
+ endif
+--- a/libweston/backend-headless/meson.build
++++ b/libweston/backend-headless/meson.build
+@@ -20,6 +20,7 @@
+ 		dep_lib_renderer_borders,
+ 	],
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston,
+ )
+--- a/libweston/backend-pipewire/meson.build
++++ b/libweston/backend-pipewire/meson.build
+@@ -29,6 +29,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_pipewire,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )
+--- a/libweston/backend-rdp/meson.build
++++ b/libweston/backend-rdp/meson.build
+@@ -60,6 +60,7 @@
+         include_directories: common_inc,
+         dependencies: deps_rdp,
+         name_prefix: '',
++        name_suffix: plugin_suffix,
+         install: true,
+         install_dir: dir_module_libweston
+ )
+--- a/libweston/backend-vnc/meson.build
++++ b/libweston/backend-vnc/meson.build
+@@ -25,6 +25,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_vnc,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )
+--- a/libweston/backend-wayland/meson.build
++++ b/libweston/backend-wayland/meson.build
+@@ -41,6 +41,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_wlwl,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )
+--- a/libweston/backend-x11/meson.build
++++ b/libweston/backend-x11/meson.build
+@@ -44,6 +44,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_x11,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )
+--- a/libweston/color-lcms/meson.build
++++ b/libweston/color-lcms/meson.build
+@@ -39,6 +39,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_color_lcms,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )
+--- a/libweston/renderer-gl/meson.build
++++ b/libweston/renderer-gl/meson.build
+@@ -56,6 +56,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_renderer_gl,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )
+--- a/lua-shell/meson.build
++++ b/lua-shell/meson.build
+@@ -25,9 +25,10 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_shell_lua,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_weston,
+-	install_rpath: '$ORIGIN'
++	install_rpath: plugin_rpath
+ )
+ env_modmap += 'lua-shell.so=@0@;'.format(plugin_shell_lua.full_path())
+ install_data('shell.lua', install_dir: get_option('libexecdir'))
+--- a/meson.build
++++ b/meson.build
+@@ -58,6 +58,15 @@
+ 
+ cc = meson.get_compiler('c')
+ 
++is_darwin = host_machine.system() == 'darwin'
++if is_darwin
++	plugin_suffix = 'so'
++	plugin_rpath = '@loader_path'
++else
++	plugin_suffix = []
++	plugin_rpath = '$ORIGIN'
++endif
++
+ global_args = cc.get_supported_arguments(
+ 	'-Wmissing-prototypes',
+ 	'-Wno-unused-parameter',
+--- a/pipewire/meson.build
++++ b/pipewire/meson.build
+@@ -25,6 +25,7 @@
+ 		include_directories: common_inc,
+ 		dependencies: deps_pipewire,
+ 		name_prefix: '',
++		name_suffix: plugin_suffix,
+ 		install: true,
+ 		install_dir: dir_module_libweston
+ 	)
+--- a/remoting/meson.build
++++ b/remoting/meson.build
+@@ -25,6 +25,7 @@
+ 		include_directories: common_inc,
+ 		dependencies: deps_remoting,
+ 		name_prefix: '',
++		name_suffix: plugin_suffix,
+ 		install: true,
+ 		install_dir: dir_module_libweston
+ 	)
+--- a/xwayland/meson.build
++++ b/xwayland/meson.build
+@@ -43,6 +43,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_xwayland,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )

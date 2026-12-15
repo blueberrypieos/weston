@@ -1,0 +1,15 @@
+Description: Remove terminal.png from the data install list
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/data/meson.build
++++ b/data/meson.build
+@@ -21,7 +21,6 @@
+ 		'sign_close.png',
+ 		'sign_maximize.png',
+ 		'sign_minimize.png',
+-		'terminal.png',
+ 		'tiling.png',
+ 		'wayland.png',
+ 		'wayland.svg',

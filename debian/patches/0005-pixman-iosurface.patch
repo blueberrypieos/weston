@@ -1,0 +1,330 @@
+Description: Read linear IOSurfaces with pixman and report output allocation failures
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/libweston/pixman-renderer.c
++++ b/libweston/pixman-renderer.c
+@@ -24,6 +24,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-14: Handle IOSurface attachment and pixman output allocation failures. */
+ 
+ #include "config.h"
+ 
+@@ -38,6 +39,11 @@
+ #include "output-capture.h"
+ #include "shared/helpers.h"
+ #include "shared/weston-drm-fourcc.h"
++#ifdef HAVE_PIE_IOSURFACE
++#include <IOSurface/IOSurfaceRef.h>
++#include <IOSurface/IOSurfacePIE.h>
++#include "iosurface-buffer.h"
++#endif
+ #include "shared/xalloc.h"
+ 
+ #include <linux/input.h>
+@@ -57,6 +63,10 @@
+ 	pixman_image_t *image;
+ 	struct weston_buffer_reference buffer_ref;
+ 	struct weston_buffer_release_reference buffer_release_ref;
++#ifdef HAVE_PIE_IOSURFACE
++
++	IOSurfaceRef iosurface;
++#endif
+ 
+ 	struct wl_listener buffer_destroy_listener;
+ 	struct wl_listener surface_destroy_listener;
+@@ -275,6 +285,48 @@
+  *                    coordinates. If NULL, use the whole source image.
+  * \param pixman_op Compositing operator, either SRC or OVER.
+  */
++
++static void
++surface_state_begin_access(struct pixman_surface_state *ps)
++{
++	struct weston_buffer *buffer = ps->buffer_ref.buffer;
++
++	if (buffer && buffer->type == WESTON_BUFFER_SHM)
++		wl_shm_buffer_begin_access(buffer->shm_buffer);
++#ifdef HAVE_PIE_IOSURFACE
++	if (ps->iosurface)
++		IOSurfaceLock(ps->iosurface, kIOSurfaceLockReadOnly, NULL);
++#endif
++}
++
++static void
++surface_state_end_access(struct pixman_surface_state *ps)
++{
++	struct weston_buffer *buffer = ps->buffer_ref.buffer;
++
++#ifdef HAVE_PIE_IOSURFACE
++	if (ps->iosurface)
++		IOSurfaceUnlock(ps->iosurface, kIOSurfaceLockReadOnly, NULL);
++#endif
++	if (buffer && buffer->type == WESTON_BUFFER_SHM)
++		wl_shm_buffer_end_access(buffer->shm_buffer);
++}
++
++static void
++surface_state_drop_image(struct pixman_surface_state *ps)
++{
++	if (ps->image) {
++		pixman_image_unref(ps->image);
++		ps->image = NULL;
++	}
++#ifdef HAVE_PIE_IOSURFACE
++	if (ps->iosurface) {
++		CFRelease(ps->iosurface);
++		ps->iosurface = NULL;
++	}
++#endif
++}
++
+ static void
+ repaint_region(struct weston_paint_node *pnode,
+ 	       pixman_region32_t *repaint_output,
+@@ -308,8 +360,7 @@
+ 	else
+ 		filter = PIXMAN_FILTER_NEAREST;
+ 
+-	if (ps->buffer_ref.buffer)
+-		wl_shm_buffer_begin_access(ps->buffer_ref.buffer->shm_buffer);
++	surface_state_begin_access(ps);
+ 
+ 	if (pnode->alpha < 1.0) {
+ 		mask.alpha = 0xffff * pnode->alpha;
+@@ -328,8 +379,7 @@
+ 	if (mask_image)
+ 		pixman_image_unref(mask_image);
+ 
+-	if (ps->buffer_ref.buffer)
+-		wl_shm_buffer_end_access(ps->buffer_ref.buffer->shm_buffer);
++	surface_state_end_access(ps);
+ 
+ 	if (pr->repaint_debug)
+ 		pixman_image_composite32(PIXMAN_OP_OVER,
+@@ -453,16 +503,8 @@
+ 	if (!ps->image)
+ 		return;
+ 
+-	/* if we still have a reference, but the underlying buffer is no longer
+-	 * available signal that we should unref image_t as well. This happens
+-	 * when using close animations, with the reference surviving the
+-	 * animation while the underlying buffer went away as the client was
+-	 * terminated. This is a particular use-case and should probably be
+-	 * refactored to provide some analogue with the GL-renderer (as in, to
+-	 * still maintain the buffer and let the compositor dispose of it). */
+ 	if (ps->buffer_ref.buffer && !ps->buffer_ref.buffer->shm_buffer) {
+-		pixman_image_unref(ps->image);
+-		ps->image = NULL;
++		surface_state_drop_image(ps);
+ 		return;
+ 	}
+ 
+@@ -657,10 +699,7 @@
+ 	ps = container_of(listener, struct pixman_surface_state,
+ 			  buffer_destroy_listener);
+ 
+-	if (ps->image) {
+-		pixman_image_unref(ps->image);
+-		ps->image = NULL;
+-	}
++	surface_state_drop_image(ps);
+ 
+ 	ps->buffer_destroy_listener.notify = NULL;
+ }
+@@ -677,14 +716,63 @@
+ 	color.blue = blue * 0xffff;
+ 	color.alpha = alpha * 0xffff;
+ 
+-	if (ps->image) {
+-		pixman_image_unref(ps->image);
+-		ps->image = NULL;
+-	}
++	surface_state_drop_image(ps);
+ 
+ 	ps->image = pixman_image_create_solid_fill(&color);
+ }
+ 
++#ifdef HAVE_PIE_IOSURFACE
++
++static void
++pixman_renderer_attach_iosurface(struct pixman_surface_state *ps,
++				 struct weston_buffer *buffer)
++{
++	const struct pixel_format_info *pixel_info;
++	IOSurfaceRef surface;
++	void *base;
++
++	if (!buffer->iosurface)
++		return;
++	surface = (IOSurfaceRef) buffer->iosurface->iosurface;
++
++	if (buffer->format_modifier != DRM_FORMAT_MOD_LINEAR) {
++		weston_log("pixman: IOSurface %u is not LINEAR\n",
++			   IOSurfaceGetID(surface));
++		if (buffer->resource)
++			weston_buffer_send_server_error(buffer,
++				"disconnecting due to an IOSurface that is not LINEAR");
++		weston_buffer_reference(&ps->buffer_ref, NULL,
++					BUFFER_WILL_NOT_BE_ACCESSED);
++		weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
++		return;
++	}
++
++	pixel_info = buffer->pixel_format;
++	base = IOSurfaceGetBaseAddress(surface);
++	if (base && pixel_info->pixman_format)
++		ps->image = pixman_image_create_bits(pixel_info->pixman_format,
++						     buffer->width, buffer->height,
++						     base, buffer->stride);
++	if (!ps->image) {
++		weston_log("pixman: cannot read IOSurface %u\n",
++			   IOSurfaceGetID(surface));
++		if (buffer->resource)
++			weston_buffer_send_server_error(buffer,
++				"disconnecting due to an IOSurface that cannot be read");
++		weston_buffer_reference(&ps->buffer_ref, NULL,
++					BUFFER_WILL_NOT_BE_ACCESSED);
++		weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
++		return;
++	}
++	ps->iosurface = (IOSurfaceRef) CFRetain(surface);
++
++	ps->buffer_destroy_listener.notify =
++		buffer_state_handle_buffer_destroy;
++	wl_signal_add(&buffer->destroy_signal,
++		      &ps->buffer_destroy_listener);
++}
++#endif
++
+ static void
+ pixman_renderer_attach(struct weston_paint_node *pnode)
+ {
+@@ -705,10 +793,7 @@
+ 		ps->buffer_destroy_listener.notify = NULL;
+ 	}
+ 
+-	if (ps->image) {
+-		pixman_image_unref(ps->image);
+-		ps->image = NULL;
+-	}
++	surface_state_drop_image(ps);
+ 
+ 	if (!buffer)
+ 		return;
+@@ -725,6 +810,13 @@
+ 		return;
+ 	}
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (buffer->type == WESTON_BUFFER_IOSURFACE) {
++		pixman_renderer_attach_iosurface(ps, buffer);
++		return;
++	}
++#endif
++
+ 	if (buffer->type != WESTON_BUFFER_SHM) {
+ 		weston_log("Pixman renderer supports only SHM buffers\n");
+ 		weston_buffer_reference(&ps->buffer_ref, NULL,
+@@ -775,10 +867,7 @@
+ 
+ 	ps->surface->renderer_state = NULL;
+ 
+-	if (ps->image) {
+-		pixman_image_unref(ps->image);
+-		ps->image = NULL;
+-	}
++	surface_state_drop_image(ps);
+ 	weston_buffer_reference(&ps->buffer_ref, NULL,
+ 				BUFFER_WILL_NOT_BE_ACCESSED);
+ 	weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
+@@ -864,6 +953,10 @@
+ 					   target, width * bytespp);
+ 
+ 	pixman_image_set_transform(ps->image, NULL);
++#ifdef HAVE_PIE_IOSURFACE
++	if (ps->iosurface)
++		IOSurfaceLock(ps->iosurface, kIOSurfaceLockReadOnly, NULL);
++#endif
+ 	pixman_image_composite32(PIXMAN_OP_SRC,
+ 				 ps->image,    /* src */
+ 				 NULL,         /* mask */
+@@ -872,6 +965,10 @@
+ 				 0, 0,         /* mask_x, mask_y */
+ 				 0, 0,         /* dest_x, dest_y */
+ 				 width, height);
++#ifdef HAVE_PIE_IOSURFACE
++	if (ps->iosurface)
++		IOSurfaceUnlock(ps->iosurface, kIOSurfaceLockReadOnly, NULL);
++#endif
+ 
+ 	pixman_image_unref(out_buf);
+ 
+@@ -1061,6 +1158,35 @@
+ 
+ static struct pixman_renderer_interface pixman_renderer_interface;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++
++static void
++pixman_renderer_setup_iosurface(struct weston_compositor *ec)
++{
++	const IOSurfacePIEFormat *f;
++	const struct pixel_format_info *info;
++	struct pie_iosurface_format_modifier pairs[64];
++	unsigned int n = 0, i;
++	size_t k;
++
++	for (k = 0; (f = IOSurfacePIEFormatAtIndex(k)) != NULL; k++) {
++		if (f->planeCount != 0)
++			continue;
++		info = pixel_format_get_info(f->drmFormat);
++		if (!info || !info->pixman_format ||
++		    !pixman_format_supported_source(info->pixman_format))
++			continue;
++		for (i = 0; i < n && pairs[i].format != f->drmFormat; i++)
++			;
++		if (i == n && n < ARRAY_LENGTH(pairs))
++			pairs[n++] = (struct pie_iosurface_format_modifier) {
++				f->drmFormat, DRM_FORMAT_MOD_LINEAR };
++	}
++
++	pie_iosurface_setup(ec, pairs, n, NULL);
++}
++#endif
++
+ WL_EXPORT int
+ pixman_renderer_init(struct weston_compositor *ec)
+ {
+@@ -1116,6 +1242,10 @@
+ 
+ 	wl_signal_init(&renderer->destroy_signal);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	pixman_renderer_setup_iosurface(ec);
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -1179,7 +1309,7 @@
+ 
+ 	po = zalloc(sizeof *po);
+ 	if (po == NULL)
+-		return -1;
++		return -ENOMEM;
+ 
+ 	output->renderer_state = po;
+ 
+@@ -1191,7 +1321,7 @@
+ 	if (!pixman_renderer_resize_output(output, &options->fb_size, &area)) {
+ 		output->renderer_state = NULL;
+ 		free(po);
+-		return -1;
++		return -ENOMEM;
+ 	}
+ 
+ 	weston_output_update_capture_info(output,

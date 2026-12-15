@@ -1,0 +1,79 @@
+Description: Build with the DRM format and mode headers from Mesa 26.2.5 in debian/src and print format modifiers in hexadecimal on PIE
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -213,8 +213,7 @@
+ 	dep_session_helper = declare_dependency(link_with: lib_session_helper)
+ endif
+ 
+-libdrm_version = dep_libdrm.version()
+-libdrm_supports_color_pipeline = libdrm_version.version_compare('>=2.4.130')
++libdrm_supports_color_pipeline = not is_darwin and dep_libdrm.version().version_compare('>=2.4.130')
+ config_h.set10('CAN_OFFLOAD_COLOR_PIPELINE', libdrm_supports_color_pipeline)
+ 
+ lib_libinput_backend = static_library(
+--- a/libweston/pixel-formats.c
++++ b/libweston/pixel-formats.c
+@@ -23,6 +23,7 @@
+  *
+  * Author: Daniel Stone <daniels@collabora.com>
+  */
++/* Modified 2026-12-14: Print format modifiers in hexadecimal on PIE. */
+ 
+ #include "config.h"
+ 
+@@ -35,7 +36,9 @@
+ #include <stdlib.h>
+ #include <wayland-client-protocol.h>
+ 
++#ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
++#endif
+ 
+ #include "shared/helpers.h"
+ #include "shared/string-helpers.h"
+@@ -1104,9 +1107,11 @@
+ WL_EXPORT char *
+ pixel_format_get_modifier(uint64_t modifier)
+ {
++	char *mod_str;
++
++#ifdef HAVE_LIBDRM
+ 	char *modifier_name;
+ 	char *vendor_name;
+-	char *mod_str;
+ 
+ 	modifier_name = drmGetFormatModifierName(modifier);
+ 	vendor_name = drmGetFormatModifierVendor(modifier);
+@@ -1137,6 +1142,9 @@
+ 
+ 	free(modifier_name);
+ 	free(vendor_name);
++#else
++	str_printf(&mod_str, "0x%" PRIx64, modifier);
++#endif
+ 
+ 	return mod_str;
+ }
+--- a/meson.build
++++ b/meson.build
+@@ -184,8 +184,14 @@
+ dep_libevdev = dependency('libevdev')
+ dep_libm = cc.find_library('m')
+ dep_libdl = cc.find_library('dl')
+-dep_libdrm = dependency('libdrm', version: '>= 2.4.108')
+-dep_libdrm_headers = dep_libdrm.partial_dependency(compile_args: true)
++if is_darwin
++	dep_libdrm_headers = declare_dependency(include_directories: include_directories('debian/src/include/drm-uapi'))
++	dep_libdrm = dep_libdrm_headers
++else
++	dep_libdrm = dependency('libdrm', version: '>= 2.4.108')
++	dep_libdrm_headers = dep_libdrm.partial_dependency(compile_args: true)
++	config_h.set('HAVE_LIBDRM', 1)
++endif
+ dep_threads = dependency('threads')
+ 
+ dep_lcms2 = dependency('lcms2', version: '>= 2.9', required: false)

@@ -1,0 +1,51 @@
+Description: Send surface enter events when clients bind an output late
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -6468,6 +6468,24 @@
+ 	wl_list_remove(wl_resource_get_link(resource));
+ }
+ 
++static enum wl_iterator_result
++send_enter_on_bind(struct wl_resource *resource, void *data)
++{
++	struct wl_resource *wloutput = data;
++	struct weston_head *head = wl_resource_get_user_data(wloutput);
++	struct weston_surface *surface;
++
++	if (!wl_resource_instance_of(resource, &wl_surface_interface,
++				     &surface_interface))
++		return WL_ITERATOR_CONTINUE;
++
++	surface = wl_resource_get_user_data(resource);
++	if (surface->output_mask & (1u << head->output->id))
++		wl_surface_send_enter(resource, wloutput);
++
++	return WL_ITERATOR_CONTINUE;
++}
++
+ static void
+ bind_output(struct wl_client *client,
+ 	    void *data, uint32_t version, uint32_t id)
+@@ -6525,6 +6543,8 @@
+ 
+ 	if (version >= WL_OUTPUT_DONE_SINCE_VERSION)
+ 		wl_output_send_done(resource);
++
++	wl_client_for_each_resource(client, send_enter_on_bind, resource);
+ }
+ 
+ static void
+@@ -8234,6 +8254,9 @@
+ 	assert(output->enabled);
+ 
+ 	weston_output_finish_animations(output);
++	if (compositor->view_list_needs_rebuild && !compositor->shutting_down)
++		weston_compositor_build_view_list(compositor);
++
+ 	weston_plane_release(&output->primary_plane);
+ 
+ 	if (output->idle_repaint_source) {

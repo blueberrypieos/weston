@@ -1,0 +1,215 @@
+Description: Build the PIE IOSurface and Vulkan clients and select capture tools
+ Recreate Vulkan swapchains when allocation feedback changes.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/clients/meson.build
++++ b/clients/meson.build
+@@ -2,6 +2,7 @@
+ 	config_h.set('USE_RESIZE_POOL', '1')
+ endif
+ 
++if get_option('cairo')
+ srcs_toytoolkit = [
+ 	'window.c',
+ 	color_management_v1_client_protocol_h,
+@@ -42,10 +43,20 @@
+ 	link_with: lib_toytoolkit,
+ 	dependencies: deps_toytoolkit,
+ )
++else
++	dep_toytoolkit = disabler()
++endif
++
+ dep_gbm = dependency('gbm', required: false, version: '>= 21.3')
+ 
+ simple_clients_enabled = get_option('simple-clients')
+ simple_build_all = simple_clients_enabled.contains('all')
++dep_simple_vulkan = dep_vulkan
++prog_simple_glslang = prog_glslang
++if simple_build_all or simple_clients_enabled.contains('vulkan')
++	dep_simple_vulkan = dependency('vulkan', required: simple_clients_enabled.contains('vulkan'))
++	prog_simple_glslang = find_program('glslangValidator', native: true, required: simple_clients_enabled.contains('vulkan'))
++endif
+ 
+ simple_clients = [
+ 	{
+@@ -186,7 +197,7 @@
+ 	},
+ ]
+ 
+-if dep_vulkan.found() and prog_glslang.found()
++if dep_simple_vulkan.found() and prog_simple_glslang.found()
+ 	srcs_simple_vulkan_shaders = [
+ 		'simple_vulkan_vertex_shader.vert',
+ 		'simple_vulkan_fragment_shader.frag',
+@@ -195,7 +206,7 @@
+ 	simple_vulkan_shaders = []
+ 	foreach s : srcs_simple_vulkan_shaders
+ 		simple_vulkan_shaders += custom_target(s + '.spv.h',
+-			command: [ prog_glslang, '@INPUT@', '--quiet', '--variable-name', '@BASENAME@', '-V', '-x', '-o', '@OUTPUT@' ],
++			command: [ prog_simple_glslang, '@INPUT@', '--quiet', '--variable-name', '@BASENAME@', '-V', '-x', '-o', '@OUTPUT@' ],
+ 			input: s,
+ 			output: '@BASENAME@.spv.h',
+ 		)
+@@ -216,14 +227,13 @@
+ 			xdg_shell_protocol_c,
+ 		],
+ 		'dep_objs': [
+-			dep_vulkan,
++			dep_simple_vulkan,
+ 			dep_libm,
+ 			dep_libshared,
+ 			dep_matrix_c,
+ 			dep_wayland_client,
+ 		],
+-		'deps': [ 'vulkan', 'wayland-cursor' ],
+-		'options': [ 'renderer-gl' ]
++		'deps': [ 'vulkan', 'wayland-cursor' ]
+ 	}
+ 
+ 	srcs_simple_dmabuf_vulkan_shaders = [
+@@ -234,7 +244,7 @@
+ 	simple_dmabuf_vulkan_shaders = []
+ 	foreach s : srcs_simple_dmabuf_vulkan_shaders
+ 		simple_dmabuf_vulkan_shaders += custom_target(s + '.spv.h',
+-			command: [ prog_glslang, '@INPUT@', '--quiet', '--variable-name', '@BASENAME@', '-V', '-x', '-o', '@OUTPUT@' ],
++			command: [ prog_simple_glslang, '@INPUT@', '--quiet', '--variable-name', '@BASENAME@', '-V', '-x', '-o', '@OUTPUT@' ],
+ 			input: s,
+ 			output: '@BASENAME@.spv.h',
+ 		)
+@@ -255,7 +265,7 @@
+ 			weston_direct_display_protocol_c,
+ 		],
+ 		'dep_objs': [
+-			dep_vulkan,
++			dep_simple_vulkan,
+                         dep_libdrm_headers,
+ 			dep_libm,
+ 			dep_libdrm,
+@@ -489,7 +499,7 @@
+ 		weston_desktop_shell_protocol_c,
+ 		tablet_unstable_v2_client_protocol_h,
+ 		tablet_unstable_v2_protocol_c,
+-		include_directories: common_inc,
++		include_directories: common_inc + [ include_directories('../debian/src/clients') ],
+ 		dependencies: dep_toytoolkit,
+ 		install_dir: get_option('libexecdir'),
+ 		install: true
+@@ -497,7 +507,7 @@
+ 	env_modmap += 'weston-desktop-shell=@0@;'.format(exe_shell_desktop.full_path())
+ endif
+ 
+-if get_option('shell-desktop') or get_option('shell-kiosk') or get_option('shell-ivi')
++if not is_darwin and get_option('cairo') and (get_option('shell-desktop') or get_option('shell-kiosk') or get_option('shell-ivi'))
+ 	exe_shooter = executable(
+ 		'weston-screenshooter',
+ 		'screenshot.c',
+@@ -531,3 +541,17 @@
+ 	)
+ 	env_modmap += 'weston-ivi-shell-user-interface=@0@;'.format(exe_shell_ivi_ui.full_path())
+ endif
++
++if get_option('backend-pie')
++	executable('weston-simple-iosurface',
++		[ '../debian/src/clients/simple-iosurface.c',
++		  '../debian/src/clients/pie/pie-iosurface-client.c',
++		  pie_iosurface_v1_client_protocol_h, pie_iosurface_v1_protocol_c,
++		  xdg_shell_client_protocol_h, xdg_shell_protocol_c,
++		  viewporter_client_protocol_h, viewporter_protocol_c,
++		  presentation_time_client_protocol_h, presentation_time_protocol_c ],
++		include_directories: common_inc,
++		dependencies: [ dep_wayland_client, dependency('IOSurface'),
++			declare_dependency(link_args: [ '-framework', 'CoreFoundation' ]) ],
++		install: true)
++endif
+--- a/clients/simple-vulkan.c
++++ b/clients/simple-vulkan.c
+@@ -26,6 +26,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-14: Recreate Vulkan swapchains on allocation feedback changes. */
+ 
+ #include "config.h"
+ 
+@@ -357,7 +358,11 @@
+ 		swapchain_create_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+ 
+ 	swapchain_create_info.presentMode = window->vk.present_mode;
+-	vkCreateSwapchainKHR(window->vk.dev, &swapchain_create_info, NULL, &window->vk.swapchain);
++	VkResult result = vkCreateSwapchainKHR(window->vk.dev, &swapchain_create_info, NULL, &window->vk.swapchain);
++	check_vk_success(result, "vkCreateSwapchainKHR");
++	fprintf(stderr, "simple-vulkan: swapchain %ux%u format=%u mode=%u\n",
++		swapchain_extent.width, swapchain_extent.height,
++		window->vk.format, window->vk.present_mode);
+ 
+ 	vkGetSwapchainImagesKHR(window->vk.dev, window->vk.swapchain,
+ 			&window->vk.image_count, NULL);
+@@ -1532,6 +1537,7 @@
+                                window->frames,
+                                benchmark_interval,
+                                (float) window->frames / benchmark_interval);
++			fflush(stdout);
+ 		}
+ 		window->frames = 0;
+ 		if (window->toggled_tearing)
+@@ -1583,11 +1589,13 @@
+ 	uint32_t image_index;
+ 	result = vkAcquireNextImageKHR(window->vk.dev, window->vk.swapchain, UINT64_MAX,
+ 				       frame->image_acquired, VK_NULL_HANDLE, &image_index);
+-	if (result == VK_SUBOPTIMAL_KHR) {
++	if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+ 		recreate_swapchain(window);
+ 		return;
+ 	}
+-	assert(result == VK_SUCCESS);
++	bool suboptimal = result == VK_SUBOPTIMAL_KHR;
++	if (!suboptimal)
++		check_vk_success(result, "vkAcquireNextImageKHR");
+ 
+ 	vkResetFences(window->vk.dev, 1, &frame->fence);
+ 
+@@ -1634,14 +1642,13 @@
+ 		result = vkQueuePresentKHR(window->vk.queue, &present_info);
+ 	}
+ 
+-	if (result != VK_SUCCESS)
+-		return;
+-	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
++	if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_SUBOPTIMAL_KHR)
++		check_vk_success(result, "vkQueuePresentKHR");
++	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || suboptimal) {
+ 		recreate_swapchain(window);
+ 		return;
+-	} else if (result != VK_SUCCESS) {
+-		assert(0);
+ 	}
++	check_vk_success(result, "vkQueuePresentKHR");
+ 
+ 	window->frames++;
+ 	window->vk.frame_index = (window->vk.frame_index + 1) % MAX_CONCURRENT_FRAMES;
+@@ -2074,8 +2081,10 @@
+ 		else if (strcmp("-p", argv[i]) == 0 && i+1 < argc) {
+ 			window.vk.present_mode = atoi(argv[++i]);
+ 			assert(window.vk.present_mode >= 0 && window.vk.present_mode < 4);
+-		} else if (strcmp("-f", argv[i]) == 0)
++		} else if (strcmp("-f", argv[i]) == 0) {
+ 			window.fullscreen = 1;
++			window.opaque = 1;
++		}
+ 		else if (strcmp("-r", argv[i]) == 0)
+ 			window.fullscreen_ratio = true;
+ 		else if (strcmp("-m", argv[i]) == 0)
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -177,7 +177,7 @@
+ option(
+ 	'simple-clients',
+ 	type: 'array',
+-	choices: [ 'all', 'damage', 'im', 'egl', 'shm', 'touch', 'dmabuf-feedback', 'dmabuf-v4l', 'dmabuf-egl' ],
++	choices: [ 'all', 'damage', 'im', 'egl', 'shm', 'touch', 'dmabuf-feedback', 'dmabuf-v4l', 'dmabuf-egl', 'vulkan' ],
+ 	value: [ 'all' ],
+ 	description: 'Sample clients: simple test programs'
+ )

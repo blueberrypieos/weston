@@ -1,0 +1,68 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+
+ifneq ($(shell pwd -P | LC_ALL=C awk '!/^[A-Za-z0-9\/._+~-]+$$/ { bad = 1 } END { print ((bad || NR != 1) ? "bad" : "ok") }'),ok)
+$(error debian/rules: the path of the tree may have only letters, digits and /._+~-: $(CURDIR))
+endif
+ifneq ($(CURDIR),$(shell pwd -P))
+$(error debian/rules: make does not see the path of the tree as the shell does)
+endif
+ifneq ($(shell test -L debian -o -L debian/build -o -L debian/files.new && echo link; \
+	test -d debian/build && find debian/build -mindepth 1 -maxdepth 1 -type l; \
+	test -d debian/build/pie && find debian/build/pie -mindepth 1 -type l \( -xtype d -o \
+		\( ! -path debian/build/pie/bin/install_name_tool ! -path debian/build/pie/bin/otool \) \)),)
+$(error debian/rules: debian, debian/build or something rules.mk writes in it is a symlink)
+endif
+
+include /usr/share/pietoolchain/rules.mk
+
+PIE_SYSROOT_DIRS += usr/share/wayland-protocols usr/share/pie-wayland-protocols
+
+define NATIVE_FILE
+[binaries]
+c = '/usr/bin/gcc'
+cpp = '/usr/bin/g++'
+pkg-config = '/usr/bin/pkgconf'
+endef
+
+MESON_OPTIONS := -Dbackend-pie=true -Dbackend-default=pie -Dbackend-headless=true \
+	-Dbackend-drm=false -Dbackend-wayland=false -Dbackend-x11=false \
+	-Dbackend-rdp=false -Dbackend-vnc=false -Dbackend-pipewire=false \
+	-Ddeprecated-remoting=false -Ddeprecated-pipewire=false \
+	-Drenderer-gl=false -Drenderer-vulkan=false -Dxwayland=false -Dsystemd=false \
+	-Dshell-desktop=true -Dshell-ivi=false -Dshell-kiosk=true -Dshell-lua=false \
+	-Dcolor-management-lcms=false -Dimage-jpeg=false -Dimage-webp=false -Dcairo=true \
+	-Ddemo-clients=false -Dsimple-clients=shm,damage,vulkan -Dtools=debug,info,terminal \
+	-Dtests=false -Ddoc=false -Dperfetto=false
+
+$(OBJ)/.configured:
+	test "$$($(PIE_PKG_CONFIG) --variable=pkgdatadir pie-wayland-protocols)" = "$(SYSROOT)/usr/share/pie-wayland-protocols"
+	test -f "$(SYSROOT)/usr/share/pie-wayland-protocols/pie/pie-iosurface-v1.xml"
+	mkdir -p $(OBJ)
+	$(file >$(W)/native.ini,$(NATIVE_FILE))
+	meson setup $(OBJ) $(SRCROOT) --cross-file $(MESON_CROSS) --prefix=/usr \
+		--native-file $(W)/native.ini \
+		--libdir=lib --libexecdir=libexec --sysconfdir=/etc --buildtype=release \
+		--wrap-mode=nofallback -Db_ndebug=false $(MESON_OPTIONS)
+	touch $@
+
+$(OBJ)/.built: $(OBJ)/.configured
+	ninja -C $(OBJ) -j$(JOBS)
+	touch $@
+
+install: $(OBJ)/.built
+	DESTDIR=$(ROOT) meson install -C $(OBJ) --no-rebuild
+	set -e; for f in $(ROOT)/usr/lib/weston/*.so $(ROOT)/usr/lib/libweston-16/*.so; do \
+		[ -f "$$f" ] || continue; $(PIE)/bin/install_name_tool -id "$${f#$(ROOT)}" "$$f"; \
+	done
+	install -Dm755 $(SRCROOT)/debian/pie-weston $(ROOT)/usr/bin/pie-weston
+	install -Dm644 -t $(ROOT)/usr/share/applications $(SRCROOT)/debian/*.desktop
+	install -Dm644 $(SRCROOT)/debian/weston.ini $(ROOT)/etc/xdg/weston/weston.ini
+	install -Dm644 $(SRCROOT)/debian/README.PIE $(ROOT)/usr/share/doc/weston/README.PIE
+	install -Dm644 $(SRCROOT)/debian/com.blueberrypieos.weston.plist $(ROOT)/System/Library/LaunchDaemons/com.blueberrypieos.weston.plist
+	install -Dm755 $(SRCROOT)/debian/pie-session.postinst $(ROOT)/DEBIAN/postinst
+	install -Dm755 $(SRCROOT)/debian/pie-session.prerm $(ROOT)/DEBIAN/prerm
+	install -Dm755 $(SRCROOT)/debian/pie-session.postrm $(ROOT)/DEBIAN/postrm
+
+.PHONY: install
