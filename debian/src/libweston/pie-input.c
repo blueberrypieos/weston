@@ -3,19 +3,15 @@
  */
 #include "config.h"
 #include <libweston/pie-input.h>
-#include <libweston/desktop.h>
+#include "pie-gamepad-v1-server-protocol.h"
 #include <libweston/shell-utils.h>
 #include "backend.h"
+#include "launcher-impl.h"
 #include "libweston-internal.h"
 #include "shared/timespec-util.h"
 #include <math.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/ioctl.h>
-#include <sys/proc_info_private.h>
 #include <dev/evdev/input.h>
-#include <bsm/libbsm.h>
-#include <libproc.h>
 #include <glob.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,13 +19,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef EVIOCPIECLAIM
-struct evdev_pie_focus { int32_t pid; uint32_t pidversion; };
-#define EVDEV_PIE_KEY_BYTES ((KEY_CNT + 7) / 8)
-#define EVIOCPIECLAIM _IOW(EVDEV_IOC_MAGIC, 0xd0, int)
-#define EVIOCPIEFOCUS _IOW(EVDEV_IOC_MAGIC, 0xd1, struct evdev_pie_focus)
-#define EVIOCPIERESERVE _IOW(EVDEV_IOC_MAGIC, 0xd2, uint8_t[EVDEV_PIE_KEY_BYTES])
-#endif
+struct gamepad_seat {
+	struct weston_pie_input *input;
+	struct wl_resource *resource;
+	struct wl_listener release;
+};
+
+struct gamepad {
+	struct wl_list link;
+	struct wl_resource *resource, *seat, *surface;
+	int64_t enter_usec;
+	uint8_t pressed[(KEY_CNT + 7) / 8];
+	int32_t axis[ABS_CNT];
+	uint32_t last_time;
+	bool changed;
+};
 
 struct pad_pointer {
 	int x, y, hat_x, hat_y;
@@ -43,8 +47,15 @@ struct pie_device {
 	struct weston_pie_input *input;
 	int fd;
 	char *path;
-	bool owned, gated;
-	bool has_mode, select, start, dropped;
+	bool owned;
+	struct wl_list gamepads;
+	char name[256];
+	struct input_id id;
+	uint8_t keys[(KEY_CNT + 7) / 8], down[(KEY_CNT + 7) / 8];
+	uint8_t axes[(ABS_CNT + 7) / 8];
+	struct input_absinfo abs[ABS_CNT];
+	bool has_mode, chord, dropped;
+	struct input_event pending;
 	struct pad_pointer pad;
 	struct wl_event_source *tick;
 	struct wl_event_source *source;
@@ -54,8 +65,15 @@ struct weston_pie_input {
 	struct wl_list devices;
 	struct wl_listener destroy;
 	struct wl_event_source *scan;
-	struct weston_pie_identity focus;
-	bool ungated_logged;
+	struct wl_global *manager;
+	struct wl_list managers, seats;
+	struct wl_listener session;
+	struct wl_listener caps;
+	struct weston_surface *fallback;
+	struct wl_listener fallback_destroy, fallback_unmap;
+	struct wl_resource *surface;
+	int64_t pointer_resume_usec;
+	bool subscribed, suspended, grabbed, opening_pad, pad_keyboard;
 	struct weston_seat *seat;
 	struct wl_event_source *mode_timer;
 	struct pie_device *mode_device;
@@ -66,45 +84,6 @@ struct weston_pie_input {
 	bool reset_pending;
 	struct weston_keyboard_grab *switcher;
 };
-
-WL_EXPORT bool
-weston_pie_identity_pid(pid_t pid, struct weston_pie_identity *out)
-{
-	struct proc_uniqidentifierinfo info;
-	if (pid <= 0 || proc_pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0,
-		&info, sizeof info) != sizeof info)
-		return false;
-	*out = (struct weston_pie_identity){ pid, (uint32_t)info.p_idversion, info.p_uniqueid };
-	return true;
-}
-
-WL_EXPORT bool
-weston_pie_identity_client(struct wl_client *client, struct weston_pie_identity *out)
-{
-	audit_token_t token;
-	socklen_t len = sizeof token;
-	pid_t pid;
-	static bool fallback_logged;
-	*out = (struct weston_pie_identity){0};
-	if (getsockopt(wl_client_get_fd(client), SOL_LOCAL, LOCAL_PEERTOKEN,
-		&token, &len) == 0 && len == sizeof token) {
-		*out = (struct weston_pie_identity){ audit_token_to_pid(token),
-			(uint32_t)audit_token_to_pidversion(token) };
-		struct weston_pie_identity current;
-		if (!weston_pie_identity_pid(out->pid, &current) || current.version != out->version) {
-			*out = (struct weston_pie_identity){0};
-			return false;
-		}
-		out->unique = current.unique;
-		return out->pid > 0;
-	}
-	wl_client_get_credentials(client, &pid, NULL, NULL);
-	if (!fallback_logged) {
-		weston_log("pie-input: peer token unavailable; using proc_pidinfo for pid=%d\n", pid);
-		fallback_logged = true;
-	}
-	return weston_pie_identity_pid(pid, out);
-}
 
 WL_EXPORT bool
 weston_pie_gamepad(int fd)
@@ -121,6 +100,576 @@ weston_pie_gamepad(int fd)
 #undef BIT
 }
 
+static void reset_gamepads(struct weston_pie_input *input);
+
+static bool
+pad_bit(const uint8_t *bits, unsigned code)
+{
+	return bits[code / 8] & (1u << (code % 8));
+}
+
+static void
+pad_set_bit(uint8_t *bits, unsigned code, bool value)
+{
+	if (value)
+		bits[code / 8] |= 1u << (code % 8);
+	else
+		bits[code / 8] &= ~(1u << (code % 8));
+}
+
+static int32_t
+axis_rest(unsigned code, const struct input_absinfo *a)
+{
+	if (code == ABS_X || code == ABS_Y || code == ABS_RX || code == ABS_RY ||
+	    (code >= ABS_HAT0X && code <= ABS_HAT3Y))
+		return ((int64_t)a->minimum + a->maximum) / 2;
+	return a->minimum;
+}
+
+static int32_t
+axis_value(const struct input_absinfo *a, int32_t value)
+{
+	return value < a->minimum ? a->minimum :
+		value > a->maximum ? a->maximum : value;
+}
+
+static bool
+pad_snapshot(struct pie_device *d)
+{
+	if (ioctl(d->fd, EVIOCGKEY(sizeof d->down), d->down) < 0)
+		return false;
+	for (unsigned i = 0; i < ABS_CNT; i++) {
+		struct input_absinfo a;
+
+		if (!pad_bit(d->axes, i))
+			continue;
+		if (ioctl(d->fd, EVIOCGABS(i), &a) < 0 || a.minimum > a.maximum)
+			return false;
+		if (!d->tick)
+			d->abs[i] = a;
+		else
+			d->abs[i].value = axis_value(&d->abs[i], a.value);
+	}
+	return true;
+}
+
+static void
+pad_name(char *name)
+{
+	unsigned char *p = (unsigned char *)name;
+
+	while (*p) {
+		unsigned char *start = p;
+		unsigned c = *p++;
+		unsigned n;
+
+		if (c < 0x80)
+			continue;
+		if (c < 0xc2 || c > 0xf4 ||
+		    (c == 0xe0 && *p < 0xa0) || (c == 0xed && *p >= 0xa0) ||
+		    (c == 0xf0 && *p < 0x90) || (c == 0xf4 && *p >= 0x90)) {
+			*start = 0;
+			return;
+		}
+		n = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+		while (n--) {
+			if ((*p++ & 0xc0) != 0x80) {
+				*start = 0;
+				return;
+			}
+		}
+	}
+}
+
+static bool
+pad_describe(struct pie_device *d)
+{
+	if (ioctl(d->fd, EVIOCGID, &d->id) < 0 ||
+	    ioctl(d->fd, EVIOCGBIT(EV_KEY, sizeof d->keys), d->keys) < 0 ||
+	    ioctl(d->fd, EVIOCGBIT(EV_ABS, sizeof d->axes), d->axes) < 0)
+		return false;
+	if (ioctl(d->fd, EVIOCGNAME(sizeof d->name), d->name) < 0)
+		d->name[0] = '\0';
+	d->name[sizeof d->name - 1] = '\0';
+	pad_name(d->name);
+	d->has_mode = pad_bit(d->keys, BTN_MODE);
+	pad_set_bit(d->keys, BTN_MODE, false);
+	return pad_snapshot(d);
+}
+
+static void
+gamepad_axes(struct pie_device *d, struct gamepad *pad, uint32_t time, bool entering)
+{
+	for (unsigned i = 0; i < ABS_CNT; i++) {
+		const struct input_absinfo *a = &d->abs[i];
+		int rest = axis_rest(i, a);
+
+		if (!pad_bit(d->axes, i))
+			continue;
+		if (entering) {
+			struct input_absinfo current;
+			pad->axis[i] = axis_value(a, ioctl(d->fd, EVIOCGABS(i), &current) < 0 ?
+						  a->value : current.value);
+		}
+		if (pad->axis[i] != rest)
+			pie_gamepad_v1_send_axis(pad->resource, time, i,
+						 entering ? pad->axis[i] : rest);
+	}
+	pie_gamepad_v1_send_frame(pad->resource, time);
+	pad->changed = false;
+}
+
+static int64_t
+gamepad_now(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_UPTIME_RAW, &now);
+	return timespec_to_usec(&now);
+}
+
+static void
+gamepad_flush(struct gamepad *pad, uint32_t time)
+{
+	if (pad->changed)
+		pie_gamepad_v1_send_frame(pad->resource, time);
+	pad->changed = false;
+}
+
+static void
+gamepad_release(struct pie_device *d, struct gamepad *pad, int64_t usec)
+{
+	uint32_t time = usec / 1000;
+
+	gamepad_flush(pad, pad->last_time);
+	for (unsigned i = 0; i < KEY_CNT; i++)
+		if (pad_bit(pad->pressed, i))
+			pie_gamepad_v1_send_button(pad->resource, time, i,
+						   PIE_GAMEPAD_V1_BUTTON_STATE_RELEASED);
+	gamepad_axes(d, pad, time, false);
+}
+
+static void
+gamepad_clear(struct gamepad *pad)
+{
+	pad->surface = NULL;
+	pad->changed = false;
+	memset(pad->pressed, 0, sizeof pad->pressed);
+}
+
+static void
+gamepad_leave(struct pie_device *d, struct gamepad *pad, int64_t usec)
+{
+	if (!pad->surface)
+		return;
+	gamepad_release(d, pad, usec);
+	pie_gamepad_v1_send_leave(pad->resource,
+		wl_display_next_serial(d->input->compositor->wl_display), pad->surface);
+	gamepad_clear(pad);
+}
+
+static void
+gamepad_enter(struct pie_device *d, struct gamepad *pad, int64_t usec)
+{
+	struct wl_resource *surface = d->input->surface;
+
+	if (pad->surface || !surface ||
+	    wl_resource_get_client(surface) != wl_resource_get_client(pad->seat))
+		return;
+	pad->surface = surface;
+	pad->enter_usec = usec;
+	pie_gamepad_v1_send_enter(pad->resource,
+		wl_display_next_serial(d->input->compositor->wl_display), surface);
+	gamepad_axes(d, pad, usec / 1000, true);
+}
+
+static void
+gamepad_update_pointer(struct weston_pie_input *input)
+{
+	struct wl_resource *seat;
+	bool was_subscribed = input->subscribed;
+
+	input->subscribed = false;
+	wl_resource_for_each(seat, &input->seats) {
+		if (input->surface &&
+		    wl_resource_get_client(seat) == wl_resource_get_client(input->surface)) {
+			input->subscribed = true;
+			if (!was_subscribed)
+				reset_gamepads(input);
+			return;
+		}
+	}
+	if (was_subscribed)
+		input->pointer_resume_usec = gamepad_now();
+}
+
+static void
+gamepad_set_focus(struct weston_pie_input *input, struct weston_surface *target, int64_t usec)
+{
+	struct wl_resource *surface = target && !input->suspended && !input->grabbed &&
+		input->compositor->session_active ? target->resource : NULL;
+	struct pie_device *d;
+	struct gamepad *pad;
+
+	if (input->surface == surface)
+		return;
+	input->surface = surface;
+	wl_list_for_each(d, &input->devices, link)
+		wl_list_for_each(pad, &d->gamepads, link)
+			gamepad_leave(d, pad, usec);
+	wl_list_for_each(d, &input->devices, link)
+		wl_list_for_each(pad, &d->gamepads, link)
+			gamepad_enter(d, pad, usec);
+	gamepad_update_pointer(input);
+}
+
+static void
+gamepad_focus(struct weston_pie_input *input)
+{
+	struct weston_keyboard *kbd = weston_seat_get_keyboard(input->seat);
+
+	gamepad_set_focus(input, kbd ? kbd->focus : input->fallback, gamepad_now());
+}
+
+struct weston_pie_input *
+weston_pie_input_for_seat(struct weston_seat *seat)
+{
+	struct weston_pie_input *input = seat->compositor->pie_input;
+
+	return input && input->seat == seat ? input : NULL;
+}
+
+void
+weston_pie_input_surface_destroyed(struct weston_seat *seat,
+				   struct wl_resource *surface)
+{
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
+	struct pie_device *d;
+	struct gamepad *pad;
+
+	if (!input || input->surface != surface)
+		return;
+	input->surface = NULL;
+	wl_list_for_each(d, &input->devices, link)
+		wl_list_for_each(pad, &d->gamepads, link)
+			if (pad->surface == surface)
+				gamepad_clear(pad);
+	gamepad_update_pointer(input);
+}
+
+static void
+clear_fallback(struct weston_pie_input *input)
+{
+	if (!input->fallback)
+		return;
+	wl_list_remove(&input->fallback_destroy.link);
+	wl_list_remove(&input->fallback_unmap.link);
+	input->fallback = NULL;
+}
+
+static void
+fallback_destroyed(struct wl_listener *listener, void *data)
+{
+	struct weston_pie_input *input = wl_container_of(listener, input, fallback_destroy);
+
+	clear_fallback(input);
+	weston_pie_input_surface_destroyed(input->seat, data);
+}
+
+static void
+fallback_unmapped(struct wl_listener *listener, void *data)
+{
+	struct weston_pie_input *input = wl_container_of(listener, input, fallback_unmap);
+
+	clear_fallback(input);
+	gamepad_focus(input);
+}
+
+static void
+gamepad_caps(struct wl_listener *listener, void *data)
+{
+	struct weston_pie_input *input = wl_container_of(listener, input, caps);
+	struct weston_surface *surface = input->fallback;
+
+	if (surface && weston_seat_get_keyboard(input->seat)) {
+		clear_fallback(input);
+		weston_seat_set_keyboard_focus(input->seat, surface);
+	}
+}
+
+WL_EXPORT struct weston_surface *
+weston_pie_input_fallback(struct weston_seat *seat)
+{
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
+
+	return input ? input->fallback : NULL;
+}
+
+void
+weston_pie_input_fallback_focus(struct weston_seat *seat, struct weston_surface *surface)
+{
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
+
+	if (!input || weston_seat_get_keyboard(seat))
+		return;
+	clear_fallback(input);
+	if (surface && surface->resource) {
+		input->fallback = surface;
+		input->fallback_destroy.notify = fallback_destroyed;
+		input->fallback_unmap.notify = fallback_unmapped;
+		wl_resource_add_destroy_listener(surface->resource, &input->fallback_destroy);
+		wl_signal_add(&surface->unmap_signal, &input->fallback_unmap);
+	}
+	gamepad_focus(input);
+}
+
+void
+weston_pie_input_grab(struct weston_seat *seat, bool grabbed)
+{
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
+
+	if (!input || input->grabbed == grabbed)
+		return;
+	input->grabbed = grabbed;
+	gamepad_focus(input);
+}
+
+static void
+gamepad_destroy(struct wl_client *client, struct wl_resource *resource)
+{
+	wl_resource_destroy(resource);
+}
+
+static const struct pie_gamepad_v1_interface gamepad_impl = {
+	.destroy = gamepad_destroy,
+};
+
+static void
+gamepad_detach(struct wl_resource *resource)
+{
+	struct gamepad *pad = wl_resource_get_user_data(resource);
+	if (!pad)
+		return;
+	wl_list_remove(&pad->link);
+	wl_resource_set_user_data(resource, NULL);
+	free(pad);
+}
+
+static void
+gamepad_announce(struct pie_device *d, struct wl_resource *seat, int64_t usec)
+{
+	struct wl_client *client = wl_resource_get_client(seat);
+	struct gamepad *pad = calloc(1, sizeof *pad);
+	uint32_t codes[KEY_CNT];
+	struct wl_array buttons = { .data = codes, .alloc = sizeof codes };
+
+	if (!pad)
+		goto fail;
+	pad->resource = wl_resource_create(client, &pie_gamepad_v1_interface, 1, 0);
+	if (!pad->resource) {
+		free(pad);
+		goto fail;
+	}
+	pad->seat = seat;
+	wl_list_insert(&d->gamepads, &pad->link);
+	wl_resource_set_implementation(pad->resource, &gamepad_impl, pad, gamepad_detach);
+	pie_gamepad_seat_v1_send_gamepad(seat, pad->resource);
+	pie_gamepad_v1_send_name(pad->resource, d->name);
+	pie_gamepad_v1_send_id(pad->resource, d->id.bustype, d->id.vendor,
+			       d->id.product, d->id.version);
+	for (unsigned i = 0; i < KEY_CNT; i++) {
+		if (pad_bit(d->keys, i)) {
+			codes[buttons.size / sizeof *codes] = i;
+			buttons.size += sizeof *codes;
+		}
+	}
+	pie_gamepad_v1_send_buttons(pad->resource, &buttons);
+	for (unsigned i = 0; i < ABS_CNT; i++) {
+		const struct input_absinfo *a = &d->abs[i];
+		if (pad_bit(d->axes, i))
+			pie_gamepad_v1_send_axis_info(pad->resource, i, a->minimum,
+				a->maximum, a->flat, a->fuzz, a->resolution);
+	}
+	pie_gamepad_v1_send_done(pad->resource);
+	gamepad_enter(d, pad, usec);
+	return;
+
+fail:
+	wl_client_post_no_memory(client);
+}
+
+static void
+gamepad_remove(struct pie_device *d)
+{
+	struct gamepad *pad, *next;
+	int64_t usec = gamepad_now();
+
+	wl_list_for_each_safe(pad, next, &d->gamepads, link) {
+		if (pad->surface)
+			gamepad_release(d, pad, usec);
+		pie_gamepad_v1_send_removed(pad->resource);
+		gamepad_detach(pad->resource);
+	}
+}
+
+static void
+gamepad_seat_destroy(struct wl_resource *seat)
+{
+	struct gamepad_seat *sub = wl_resource_get_user_data(seat);
+	struct weston_pie_input *input;
+	struct pie_device *d;
+	struct gamepad *pad, *next;
+
+	if (!sub)
+		return;
+	input = sub->input;
+	wl_list_remove(&sub->release.link);
+	wl_list_remove(wl_resource_get_link(seat));
+	wl_resource_set_user_data(seat, NULL);
+	free(sub);
+	wl_list_for_each(d, &input->devices, link) {
+		wl_list_for_each_safe(pad, next, &d->gamepads, link) {
+			if (pad->seat != seat)
+				continue;
+			gamepad_detach(pad->resource);
+		}
+	}
+	gamepad_update_pointer(input);
+}
+
+static void
+gamepad_seat_released(struct wl_listener *listener, void *data)
+{
+	struct gamepad_seat *sub = wl_container_of(listener, sub, release);
+
+	gamepad_seat_destroy(sub->resource);
+}
+
+static const struct pie_gamepad_seat_v1_interface gamepad_seat_impl = {
+	.destroy = gamepad_destroy,
+};
+
+static void
+gamepad_get_seat(struct wl_client *client, struct wl_resource *manager,
+		 uint32_t id, struct wl_resource *wl_seat)
+{
+	struct weston_pie_input *input = wl_resource_get_user_data(manager);
+	struct wl_resource *seat = wl_resource_create(client, &pie_gamepad_seat_v1_interface, 1, id);
+	struct gamepad_seat *sub;
+	struct pie_device *d;
+	int64_t usec = gamepad_now();
+
+	if (!seat) {
+		wl_client_post_no_memory(client);
+		return;
+	}
+	if (!input->seat || wl_resource_get_user_data(wl_seat) != input->seat) {
+		wl_resource_set_implementation(seat, &gamepad_seat_impl, NULL, NULL);
+		return;
+	}
+	sub = calloc(1, sizeof *sub);
+	if (!sub) {
+		wl_client_post_no_memory(client);
+		return;
+	}
+	sub->resource = seat;
+	sub->input = input;
+	sub->release.notify = gamepad_seat_released;
+	wl_resource_add_destroy_listener(wl_seat, &sub->release);
+	wl_resource_set_implementation(seat, &gamepad_seat_impl, sub, gamepad_seat_destroy);
+	wl_list_insert(&input->seats, wl_resource_get_link(seat));
+	wl_list_for_each(d, &input->devices, link)
+		if (d->tick)
+			gamepad_announce(d, seat, usec);
+	gamepad_update_pointer(input);
+}
+
+static const struct pie_gamepad_manager_v1_interface gamepad_manager_impl = {
+	.destroy = gamepad_destroy,
+	.get_seat = gamepad_get_seat,
+};
+
+static void
+gamepad_manager_destroy(struct wl_resource *manager)
+{
+	wl_list_remove(wl_resource_get_link(manager));
+}
+
+static void
+gamepad_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+	struct weston_pie_input *input = data;
+	struct wl_resource *manager = wl_resource_create(client, &pie_gamepad_manager_v1_interface,
+							 version, id);
+	if (!manager) {
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_resource_set_implementation(manager, &gamepad_manager_impl, input, gamepad_manager_destroy);
+	wl_list_insert(&input->managers, wl_resource_get_link(manager));
+}
+
+static int64_t
+pad_event_usec(const struct input_event *e)
+{
+	return (int64_t)e->input_event_sec * 1000000 + e->input_event_usec;
+}
+
+static void
+gamepad_send(struct pie_device *d, const struct input_event *e,
+	     const struct input_event *tap_release)
+{
+	struct gamepad *pad;
+	unsigned code = e->code;
+	int64_t usec = pad_event_usec(e);
+	uint32_t time = (tap_release ? pad_event_usec(tap_release) : usec) / 1000;
+
+	wl_list_for_each(pad, &d->gamepads, link) {
+		if (!pad->surface || usec <= pad->enter_usec)
+			continue;
+		if (tap_release)
+			gamepad_flush(pad, pad->last_time);
+		if (e->type == EV_KEY) {
+			if (!e->value && !pad_bit(pad->pressed, code))
+				continue;
+			pad_set_bit(pad->pressed, code, e->value);
+			pie_gamepad_v1_send_button(pad->resource, time, code, e->value);
+		} else if (e->type == EV_ABS) {
+			if (pad->axis[code] == d->abs[code].value)
+				continue;
+			pad->axis[code] = d->abs[code].value;
+			pie_gamepad_v1_send_axis(pad->resource, time, code, pad->axis[code]);
+		} else {
+			gamepad_flush(pad, time);
+			continue;
+		}
+		pad->last_time = time;
+		pad->changed = true;
+		if (tap_release)
+			gamepad_flush(pad, time);
+	}
+}
+
+static void
+gamepad_event(struct pie_device *d, const struct input_event *e)
+{
+	unsigned code = e->code;
+
+	if (e->type == EV_KEY) {
+		if (code >= KEY_CNT || !pad_bit(d->keys, code) ||
+		    (e->value != 0 && e->value != 1) || pad_bit(d->down, code) == e->value)
+			return;
+		pad_set_bit(d->down, code, e->value);
+	} else if (e->type == EV_ABS) {
+		if (code >= ABS_CNT || !pad_bit(d->axes, code))
+			return;
+		d->abs[code].value = axis_value(&d->abs[code], e->value);
+	} else if (e->type != EV_SYN || code != SYN_REPORT) {
+		return;
+	}
+	gamepad_send(d, e, NULL);
+}
+
 static void
 switcher_press(struct weston_pie_input *input, uint32_t key)
 {
@@ -130,7 +679,7 @@ switcher_press(struct weston_pie_input *input, uint32_t key)
 
 	if (!kbd || kbd->grab != input->switcher || !input->compositor->session_active)
 		return;
-	clock_gettime(CLOCK_MONOTONIC, &now);
+	clock_gettime(CLOCK_UPTIME_RAW, &now);
 	weston_compositor_wake(input->compositor);
 	weston_key_event_init(&event, &now, input->seat, key,
 			      WL_KEYBOARD_KEY_STATE_PRESSED, STATE_UPDATE_NONE);
@@ -161,7 +710,7 @@ desktop_binding(struct weston_pie_input *input, uint32_t key)
 	if (previous != &kbd->default_grab && previous != &kbd->input_method_grab)
 		return;
 
-	clock_gettime(CLOCK_MONOTONIC, &now);
+	clock_gettime(CLOCK_UPTIME_RAW, &now);
 	weston_compositor_wake(input->compositor);
 	seat->modifier_state = mod;
 	input->opening_switcher = key == KEY_TAB;
@@ -208,7 +757,7 @@ mode_timeout(void *data)
 
 	if (input->mode_down) {
 		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
+		clock_gettime(CLOCK_UPTIME_RAW, &now);
 		int64_t remaining = 1000 - timespec_sub_to_msec(&now, &input->mode_start);
 		if (remaining > 0) {
 			wl_event_source_timer_update(input->mode_timer, remaining);
@@ -231,7 +780,7 @@ mode_event(struct weston_pie_input *input, struct pie_device *d, int value)
 		cancel_mode(input);
 		return;
 	}
-	clock_gettime(CLOCK_MONOTONIC, &now);
+	clock_gettime(CLOCK_UPTIME_RAW, &now);
 	if (value == 1 && !input->mode_down) {
 		input->mode_down = true;
 		input->mode_device = d;
@@ -247,14 +796,9 @@ mode_event(struct weston_pie_input *input, struct pie_device *d, int value)
 static bool
 pointer_paused(struct weston_pie_input *input)
 {
-	struct weston_keyboard *kbd = weston_seat_get_keyboard(input->seat);
-	struct weston_desktop_surface *surface;
-
-	if (!input->compositor->session_active ||
-	    wl_list_empty(&input->compositor->output_list))
-		return true;
-	surface = kbd && kbd->focus ? weston_surface_get_desktop_surface(kbd->focus) : NULL;
-	return surface && weston_desktop_surface_get_fullscreen(surface);
+	return input->subscribed || (input->grabbed && !input->switcher) ||
+		!input->compositor->session_active ||
+		wl_list_empty(&input->compositor->output_list);
 }
 
 static void
@@ -272,7 +816,7 @@ pad_button(struct pie_device *d, uint32_t button, bool pressed)
 		if (other != d && (button == BTN_LEFT ? other->pad.south : other->pad.east))
 			return;
 	}
-	clock_gettime(CLOCK_MONOTONIC, &now);
+	clock_gettime(CLOCK_UPTIME_RAW, &now);
 	weston_pointer_button_event_init(&event, &now, d->input->seat, button,
 			pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
 	notify_button(&event);
@@ -325,7 +869,8 @@ weston_pie_input_switcher(struct weston_keyboard *keyboard,
 	wl_list_for_each(d, &input->devices, link) {
 		if (d->tick) {
 			pad_reset(d);
-			d->select = d->start = false;
+			d->pending.code = 0;
+			d->chord = false;
 		}
 	}
 	input->switcher = grab;
@@ -447,7 +992,7 @@ pad_tick(void *data)
 			switcher_stick_step(d);
 		return 0;
 	}
-	clock_gettime(CLOCK_MONOTONIC, &now);
+	clock_gettime(CLOCK_UPTIME_RAW, &now);
 	ms = timespec_to_msec(&now);
 	if (direction.x || direction.y) {
 		struct weston_output *output = weston_shell_utils_get_focused_output(seat->compositor);
@@ -484,6 +1029,31 @@ pad_tick(void *data)
 }
 
 static void
+pad_chord(struct pie_device *d, const struct input_event *event)
+{
+	unsigned other = event->code == BTN_SELECT ? BTN_START : BTN_SELECT;
+
+	if (pad_bit(d->down, event->code) == event->value)
+		return;
+	pad_set_bit(d->down, event->code, event->value);
+	if (event->value) {
+		if (pad_bit(d->down, other)) {
+			d->pending.code = 0;
+			d->chord = true;
+		} else {
+			d->pending = *event;
+		}
+	} else if (d->chord) {
+		d->chord = false;
+		desktop_binding(d->input, KEY_TAB);
+	} else if (d->pending.code == event->code) {
+		gamepad_send(d, &d->pending, event);
+		gamepad_send(d, event, NULL);
+		d->pending.code = 0;
+	}
+}
+
+static void
 pad_event(struct pie_device *d, const struct input_event *event)
 {
 	struct pad_pointer *pad = &d->pad;
@@ -498,17 +1068,15 @@ pad_event(struct pie_device *d, const struct input_event *event)
 			mode_event(d->input, d, value);
 			return;
 		}
-		if (event->code == BTN_SELECT || event->code == BTN_START) {
-			bool chord = d->select && d->start;
-			if (event->code == BTN_SELECT)
-				d->select = value;
-			else
-				d->start = value;
-			if (!d->has_mode && chord && !value)
-				desktop_binding(d->input, KEY_TAB);
+		if (!d->has_mode && (event->code == BTN_SELECT || event->code == BTN_START) &&
+		    pad_bit(d->keys, BTN_SELECT) && pad_bit(d->keys, BTN_START)) {
+			pad_chord(d, event);
 			return;
 		}
 	}
+	gamepad_event(d, event);
+	if (pad_event_usec(event) <= d->input->pointer_resume_usec)
+		return;
 	if (pointer_paused(d->input)) {
 		pad_reset(d);
 		return;
@@ -541,7 +1109,7 @@ pad_event(struct pie_device *d, const struct input_event *event)
 	}
 	after = pad_direction(pad);
 	if ((after.x || after.y) && before.x * after.x + before.y * after.y <= 0) {
-		clock_gettime(CLOCK_MONOTONIC, &now);
+		clock_gettime(CLOCK_UPTIME_RAW, &now);
 		pad->started = timespec_to_msec(&now);
 		pad->last = pad->started - 16;
 		pad_tick(d);
@@ -555,21 +1123,23 @@ pad_enable(struct pie_device *d)
 {
 	struct weston_pie_input *input = d->input;
 	struct wl_event_loop *loop = wl_display_get_event_loop(input->compositor->wl_display);
-	uint8_t keys[(KEY_CNT + 7) / 8] = {0};
+	struct wl_resource *seat;
+	int64_t usec;
 
 	if (d->tick || !input->seat)
 		return true;
+	if (!pad_describe(d))
+		return false;
 	d->tick = wl_event_loop_add_timer(loop, pad_tick, d);
 	if (!d->tick)
 		return false;
-	if (weston_seat_init_keyboard(input->seat, NULL) < 0)
+	if (weston_seat_init_pointer(input->seat) < 0)
 		goto fail;
-	if (weston_seat_init_pointer(input->seat) < 0) {
-		weston_seat_release_keyboard(input->seat);
-		goto fail;
-	}
-	if (ioctl(d->fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0)
-		d->has_mode = keys[BTN_MODE / 8] & (1u << (BTN_MODE % 8));
+	if (!input->pad_keyboard && weston_seat_init_keyboard(input->seat, NULL) == 0)
+		input->pad_keyboard = true;
+	usec = gamepad_now();
+	wl_resource_for_each(seat, &input->seats)
+		gamepad_announce(d, seat, usec);
 	return true;
 
 fail:
@@ -583,44 +1153,63 @@ pad_disable(struct pie_device *d)
 {
 	if (!d->tick)
 		return;
+	gamepad_remove(d);
 	if (d->input->mode_device == d)
 		cancel_mode(d->input);
 	if (d->input->seat) {
 		pad_reset(d);
 		weston_seat_release_pointer(d->input->seat);
-		weston_seat_release_keyboard(d->input->seat);
 	}
 	wl_event_source_remove(d->tick);
 	d->tick = NULL;
-	d->select = d->start = d->dropped = false;
+	d->pending.code = 0;
+	d->chord = d->dropped = false;
+}
+
+static void
+pad_close(struct pie_device *d)
+{
+	struct weston_launcher *launcher = d->input->compositor->launcher;
+
+	if (d->source) {
+		wl_event_source_remove(d->source);
+		d->source = NULL;
+	}
+	if (d->fd >= 0) {
+		launcher->iface->close(launcher, d->fd);
+		d->fd = -1;
+	}
 }
 
 static void
 device_drop(struct pie_device *d, const char *reason)
 {
 	weston_log("pie-input: released path=%s fd=%d owner=%s reason=%s\n",
-		d->path, d->fd, d->owned ? "gamepad" : "libseat", reason);
+		d->path, d->fd, d->owned ? "gamepad" : "libinput", reason);
 	pad_disable(d);
-	if (d->source)
-		wl_event_source_remove(d->source);
 	if (d->owned)
-		close(d->fd);
+		pad_close(d);
 	wl_list_remove(&d->link);
 	free(d->path);
 	free(d);
 }
 
-static int
-apply_focus(struct pie_device *d)
+static bool
+gamepad_resync(struct pie_device *d, const struct input_event *report)
 {
-	if (!d->gated) return 0;
-	struct evdev_pie_focus f = { d->input->focus.pid, d->input->focus.version };
-	if (ioctl(d->fd, EVIOCPIEFOCUS, &f) == 0)
-		return 0;
-	weston_log("pie-input: focus failed path=%s pid=%d: %s\n", d->path, f.pid, strerror(errno));
-	f = (struct evdev_pie_focus){0};
-	ioctl(d->fd, EVIOCPIEFOCUS, &f);
-	return -1;
+	struct gamepad *pad;
+	int64_t usec = pad_event_usec(report);
+	int64_t now = gamepad_now();
+
+	if (!pad_snapshot(d))
+		return false;
+	wl_list_for_each(pad, &d->gamepads, link)
+		if (usec > pad->enter_usec)
+			gamepad_leave(d, pad, now);
+	wl_list_for_each(pad, &d->gamepads, link)
+		gamepad_enter(d, pad, now);
+	d->dropped = false;
+	return true;
 }
 
 static int
@@ -642,10 +1231,18 @@ read_gamepad(int fd, uint32_t mask, void *data)
 					if (d->input->mode_device == d)
 						cancel_mode(d->input);
 					pad_reset(d);
-					d->select = d->start = false;
+					d->pending.code = 0;
+					d->chord = false;
 					d->dropped = true;
 				} else if (e->code == SYN_REPORT) {
-					d->dropped = false;
+					if (d->dropped) {
+						if (!gamepad_resync(d, e)) {
+							device_drop(d, "snapshot-failed");
+							return 0;
+						}
+					} else {
+						gamepad_event(d, e);
+					}
 				}
 			}
 			if (d->dropped || (e->type != EV_KEY && e->type != EV_ABS))
@@ -659,12 +1256,48 @@ read_gamepad(int fd, uint32_t mask, void *data)
 	return 0;
 }
 
+void
+weston_pie_input_seat_removed(struct weston_seat *seat)
+{
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
+	struct wl_resource *resource, *tmp;
+	struct pie_device *d, *next;
+
+	if (!input)
+		return;
+	wl_list_remove(&input->caps.link);
+	clear_fallback(input);
+	input->seat = NULL;
+	input->surface = NULL;
+	input->switcher = NULL;
+	cancel_mode(input);
+	wl_resource_for_each_safe(resource, tmp, &input->seats)
+		gamepad_seat_destroy(resource);
+	wl_list_for_each_safe(d, next, &input->devices, link)
+		if (d->owned)
+			device_drop(d, "seat-removed");
+}
+
 static void
 destroy_input(struct wl_listener *listener, void *data)
 {
 	struct weston_pie_input *input = wl_container_of(listener, input, destroy);
 	struct pie_device *d, *next;
-	input->seat = NULL;
+	struct wl_resource *resource, *tmp;
+
+	if (input->manager) {
+		wl_list_remove(&input->session.link);
+		wl_global_destroy(input->manager);
+	}
+	wl_resource_for_each_safe(resource, tmp, &input->managers)
+		wl_resource_destroy(resource);
+	if (input->seat) {
+		struct weston_seat *seat = input->seat;
+
+		weston_pie_input_seat_removed(seat);
+		if (input->pad_keyboard)
+			weston_seat_release_keyboard(seat);
+	}
 	if (input->scan)
 		wl_event_source_remove(input->scan);
 	wl_list_for_each_safe(d, next, &input->devices, link)
@@ -689,73 +1322,64 @@ get_input(struct weston_compositor *compositor)
 		return NULL;
 	input->compositor = compositor;
 	wl_list_init(&input->devices);
+	wl_list_init(&input->managers);
+	wl_list_init(&input->seats);
 	input->destroy.notify = destroy_input;
 	wl_signal_add(&compositor->destroy_signal, &input->destroy);
 	compositor->pie_input = input;
-	weston_log("pie-input: pidversion=LOCAL_PEERTOKEN/libbsm; proc_pidinfo fallback\n");
 	return input;
 }
 
-static int
-claim_device(struct weston_compositor *compositor, const char *path, int fd, bool owned)
+static struct pie_device *
+track_device(struct weston_pie_input *input, const char *path, int fd, bool owned)
 {
-	struct weston_pie_input *input;
-	struct pie_device *d, *old, *next;
-	uint8_t keys[EVDEV_PIE_KEY_BYTES] = {0};
-	int claim = 1;
-	if (strncmp(path, "/dev/input/event", 16) != 0)
-		return 0;
-	input = get_input(compositor);
-	if (!input)
-		return -1;
-	wl_list_for_each_safe(old, next, &input->devices, link) {
-		if (strcmp(old->path, path))
-			continue;
-		if (old->fd == fd || owned)
-			return 0;
-		if (old->owned)
-			device_drop(old, "libseat-handoff");
-	}
-	bool gated = ioctl(fd, EVIOCPIECLAIM, &claim) == 0;
-	if (!gated) {
-		if (errno == ENOTTY || errno == EINVAL || (owned && errno == ENOTSUP)) {
-			if (!input->ungated_logged) {
-				weston_log("pie-input: kernel focus gating unavailable; direct evdev readers receive input regardless of focus\n");
-				input->ungated_logged = true;
-			}
-		} else if (errno == ENOTSUP) {
-			weston_log("pie-input: unclaimed touch path=%s\n", path);
-			return 0;
-		} else {
-			weston_log("pie-input: claim failed path=%s: %s\n", path, strerror(errno));
-			return -1;
-		}
-	}
-	if (gated) {
-		keys[KEY_ESC / 8] |= 1u << (KEY_ESC % 8);
-		keys[BTN_MODE / 8] |= 1u << (BTN_MODE % 8);
-		if (ioctl(fd, EVIOCPIERESERVE, keys) < 0) return -1;
-	}
-	d = calloc(1, sizeof *d);
+	struct pie_device *d = calloc(1, sizeof *d);
 	if (!d)
-		return -1;
+		return NULL;
 	d->path = strdup(path);
+	if (!d->path) {
+		free(d);
+		return NULL;
+	}
 	d->fd = fd;
 	d->input = input;
 	d->owned = owned;
-	d->gated = gated;
-	if (!d->path) { free(d); return -1; }
+	wl_list_init(&d->gamepads);
 	wl_list_insert(&input->devices, &d->link);
-	apply_focus(d);
-	weston_log("pie-input: opened path=%s fd=%d owner=%s gated=%u\n", path, fd,
-		d->owned ? "gamepad" : "libseat", d->gated);
-	return 0;
+	weston_log("pie-input: opened path=%s fd=%d owner=%s\n", path, fd,
+		d->owned ? "gamepad" : "libinput");
+	return d;
 }
 
 WL_EXPORT int
 weston_pie_input_open(struct weston_compositor *compositor, const char *path, int fd)
 {
-	return claim_device(compositor, path, fd, false);
+	struct weston_pie_input *input;
+	struct pie_device *d, *next;
+	int flags;
+
+	if (strncmp(path, "/dev/input/event", 16) != 0)
+		return 0;
+	flags = fcntl(fd, F_GETFD);
+	if (flags < 0 || (!(flags & FD_CLOEXEC) &&
+			  fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0))
+		return -1;
+	flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || (!(flags & O_NONBLOCK) &&
+			  fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
+		return -1;
+	input = get_input(compositor);
+	if (!input)
+		return -1;
+	if (input->opening_pad)
+		return 0;
+	wl_list_for_each_safe(d, next, &input->devices, link) {
+		if (d->fd == fd)
+			return 0;
+		if (d->owned && d->fd >= 0 && !strcmp(d->path, path))
+			device_drop(d, "libinput-handoff");
+	}
+	return track_device(input, path, fd, false) ? 0 : -1;
 }
 
 WL_EXPORT void
@@ -765,48 +1389,122 @@ weston_pie_input_close(struct weston_compositor *compositor, int fd)
 	if (!compositor->pie_input)
 		return;
 	wl_list_for_each_safe(d, next, &compositor->pie_input->devices, link)
-		if (d->fd == fd)
-			device_drop(d, "libseat-close");
+		if (!d->owned && d->fd == fd)
+			device_drop(d, "libinput-close");
+}
+
+static int
+pad_open(struct weston_pie_input *input, const char *path)
+{
+	struct weston_launcher *launcher = input->compositor->launcher;
+	struct pie_device *d;
+	int clock_id = CLOCK_MONOTONIC;
+	int fd;
+
+	if (!input->compositor->session_active || !launcher)
+		return -1;
+	wl_list_for_each(d, &input->devices, link)
+		if (d->fd >= 0 && !strcmp(d->path, path))
+			return -1;
+	input->opening_pad = true;
+	fd = launcher->iface->open(launcher, path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	input->opening_pad = false;
+	if (fd >= 0 && (!weston_pie_gamepad(fd) ||
+		       ioctl(fd, EVIOCSCLOCKID, &clock_id) < 0)) {
+		launcher->iface->close(launcher, fd);
+		return -1;
+	}
+	return fd;
+}
+
+static bool
+pad_watch(struct pie_device *d)
+{
+	struct wl_display *display = d->input->compositor->wl_display;
+	d->source = wl_event_loop_add_fd(wl_display_get_event_loop(display),
+		d->fd, WL_EVENT_READABLE, read_gamepad, d);
+	return d->source != NULL;
 }
 
 static int
 scan_gamepads(void *data)
 {
 	struct weston_pie_input *input = data;
-	struct pie_device *d;
+	struct weston_launcher *launcher = input->compositor->launcher;
 	glob_t paths = {0};
+
+	if (!input->seat || !input->compositor->session_active || input->suspended)
+		return 0;
 	glob("/dev/input/event*", 0, NULL, &paths);
 	for (size_t i = 0; i < paths.gl_pathc; i++) {
-		bool known = false;
-		int fd;
-		wl_list_for_each(d, &input->devices, link)
-			if (!strcmp(d->path, paths.gl_pathv[i]))
-				known = true;
-		if (known)
-			continue;
-		fd = open(paths.gl_pathv[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		const char *path = paths.gl_pathv[i];
+		int fd = pad_open(input, path);
+		struct pie_device *d;
+
 		if (fd < 0)
 			continue;
-		if (!weston_pie_gamepad(fd) || claim_device(input->compositor, paths.gl_pathv[i], fd, true) < 0) {
-			close(fd);
-			continue;
-		}
-		bool found = false;
-		wl_list_for_each(d, &input->devices, link)
-			if (d->fd == fd) {
-				found = true;
-				d->source = wl_event_loop_add_fd(wl_display_get_event_loop(input->compositor->wl_display),
-					fd, WL_EVENT_READABLE, read_gamepad, d);
-				if (!d->source || !pad_enable(d))
-					device_drop(d, "event-source-failed");
-				break;
-			}
-		if (!found)
-			close(fd);
+		d = track_device(input, path, fd, true);
+		if (!d)
+			launcher->iface->close(launcher, fd);
+		else if (!pad_watch(d) || !pad_enable(d))
+			device_drop(d, "setup-failed");
 	}
 	globfree(&paths);
 	wl_event_source_timer_update(input->scan, 2000);
 	return 0;
+}
+
+static bool
+pad_resume(struct pie_device *d)
+{
+	struct pie_device current = {0};
+
+	current.fd = d->fd = pad_open(d->input, d->path);
+	if (d->fd < 0 || !pad_describe(&current) ||
+	    strcmp(d->name, current.name) || memcmp(&d->id, &current.id, sizeof d->id) ||
+	    d->has_mode != current.has_mode || memcmp(d->keys, current.keys, sizeof d->keys) ||
+	    memcmp(d->axes, current.axes, sizeof d->axes))
+		return false;
+	for (unsigned i = 0; i < ABS_CNT; i++) {
+		struct input_absinfo axis = current.abs[i];
+		axis.value = d->abs[i].value;
+		if (memcmp(&axis, &d->abs[i], sizeof axis))
+			return false;
+	}
+	memcpy(d->abs, current.abs, sizeof d->abs);
+	memcpy(d->down, current.down, sizeof d->down);
+	return pad_watch(d);
+}
+
+static void
+gamepad_session(struct wl_listener *listener, void *data)
+{
+	struct weston_pie_input *input = wl_container_of(listener, input, session);
+	struct pie_device *d, *next;
+
+	if (!input->seat)
+		return;
+	if (!input->compositor->session_active) {
+		input->suspended = true;
+		gamepad_focus(input);
+		wl_event_source_timer_update(input->scan, 0);
+		cancel_mode(input);
+		wl_list_for_each(d, &input->devices, link) {
+			if (!d->owned)
+				continue;
+			pad_reset(d);
+			d->pending.code = 0;
+			d->chord = d->dropped = false;
+			pad_close(d);
+		}
+	} else if (input->suspended) {
+		wl_list_for_each_safe(d, next, &input->devices, link)
+			if (d->owned && !pad_resume(d))
+				device_drop(d, "resume-failed");
+		input->suspended = false;
+		gamepad_focus(input);
+		scan_gamepads(input);
+	}
 }
 
 WL_EXPORT int
@@ -819,6 +1517,16 @@ weston_pie_input_start(struct weston_seat *seat)
 	if (!input)
 		return -1;
 	input->seat = seat;
+	input->caps.notify = gamepad_caps;
+	wl_signal_add(&seat->updated_caps_signal, &input->caps);
+	input->suspended = !compositor->session_active;
+	input->manager = wl_global_create(compositor->wl_display,
+			&pie_gamepad_manager_v1_interface, 1, input, gamepad_bind);
+	if (!input->manager)
+		return -1;
+	input->session.notify = gamepad_session;
+	wl_signal_add(&compositor->session_signal, &input->session);
+	gamepad_focus(input);
 	input->mode_timer = wl_event_loop_add_timer(loop, mode_timeout, input);
 	input->scan = wl_event_loop_add_timer(loop, scan_gamepads, input);
 	if (!input->mode_timer || !input->scan)
@@ -831,7 +1539,7 @@ weston_pie_input_event(struct weston_compositor *compositor, unsigned type, unsi
 {
 	struct weston_pie_input *input = compositor->pie_input;
 
-	if (!input)
+	if (!input || !input->seat)
 		return false;
 	if (type == EV_KEY && code == BTN_MODE) {
 		mode_event(input, NULL, value);
@@ -840,30 +1548,12 @@ weston_pie_input_event(struct weston_compositor *compositor, unsigned type, unsi
 	return false;
 }
 
-WL_EXPORT void
-weston_pie_input_focus(struct weston_compositor *compositor, struct weston_pie_identity focus)
+void
+weston_pie_input_keyboard_focus(struct weston_seat *seat, struct weston_surface *surface,
+				const struct timespec *time)
 {
-	struct weston_pie_input *input = get_input(compositor);
-	struct pie_device *d;
-	if (!input)
-		return;
-	input->focus = focus;
-	wl_list_for_each(d, &input->devices, link)
-		apply_focus(d);
-	weston_log("pie-input: focus pid=%d pidversion=%u\n", focus.pid, focus.version);
-}
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
 
-WL_EXPORT void
-weston_pie_input_default_focus(struct weston_compositor *compositor, struct weston_surface *surface)
-{
-	struct weston_pie_identity focus = {0};
-	if (compositor->state == WESTON_COMPOSITOR_OFFSCREEN)
-		return;
-	struct weston_desktop_surface *desktop =
-		surface ? weston_surface_get_desktop_surface(surface) : NULL;
-	if (desktop && weston_desktop_surface_get_fullscreen(desktop) && compositor->pie_input)
-		reset_gamepads(compositor->pie_input);
-	if (surface && surface->resource)
-		weston_pie_identity_client(wl_resource_get_client(surface->resource), &focus);
-	weston_pie_input_focus(compositor, focus);
+	if (input)
+		gamepad_set_focus(input, surface, timespec_to_usec(time));
 }

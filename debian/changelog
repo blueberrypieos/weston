@@ -1,3 +1,28 @@
+weston (16.0.1+ds1-2) blueberry-pie-os; urgency=medium
+
+  * Order pie_gamepad_v1 focus changes around keyboard focus events.
+    Track focus on keyboardless seats. Pause during compositor grabs.
+    Keep the Select and Start switcher chord in Weston.
+  * Release reported buttons and reset displaced axes before leave or removal.
+    Centre sticks and hats. Bound axis values to the advertised range.
+  * Clear gamepad focus silently on surface destruction or seat teardown.
+  * Send current pad axes on enter. Filter input queued before enter.
+  * Use the evdev uptime clock for gamepad focus and synthetic input.
+  * Report deferred Select and Start taps at release time.
+  * Require pie-wayland-protocols 2 or later at configure time.
+  * Keep keyboard focus when the last gamepad disconnects.
+  * Run Weston and its clients as the login user. Open input through seatd.
+  * Set input descriptors to nonblocking and close them on exec.
+  * Start sessions through pie-login. Ship desktop settings in pie-session.
+  * Keep the running desktop during upgrades. Retire the root job at reboot.
+    Wait for the old desktop to exit before opening input for the new one.
+  * Run /usr/bin/pie-weston from the desktop session entry.
+  * Reset held repaints when switching modes or disabling an output.
+  * Give each PIE output its own timer for busy repaint retries.
+    Use it for busy direct scanout imports.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 15 Dec 2026 00:00:00 +0000
+
 weston (16.0.1+ds1-1) blueberry-pie-os; urgency=medium
 
   * Weston 16.0.1

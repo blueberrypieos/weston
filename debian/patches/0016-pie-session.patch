@@ -1,0 +1,15 @@
+Description: Start the Weston desktop session through pie-weston
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-17
+---
+--- a/frontend/weston.desktop
++++ b/frontend/weston.desktop
+@@ -1,5 +1,6 @@
++# Modified 2026-12-17: Run the PIE session launcher.
+ [Desktop Entry]
+ Name=Weston
+ Comment=The reference Wayland server
+-Exec=weston
++Exec=/usr/bin/pie-weston
+ Type=Application

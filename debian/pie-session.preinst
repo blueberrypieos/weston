@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026 The Blueberry Pie OS Authors
+# Usage: pie-session.preinst upgrade OLD-VERSION NEW-VERSION
+
+set -eu
+[ "${1:-}" = upgrade ] && [ "${2:-}" = 16.0.1+ds1-1 ] || exit 0
+jobs=$(launchctl list)
+pid=$(printf '%s\n' "$jobs" | awk '$3 == "com.blueberrypieos.weston" && $1 ~ /^[1-9][0-9]*$/ { print $1 }')
+if [ -n "$pid" ]; then
+	echo "$pid" > /var/run/pie-weston-legacy
+fi

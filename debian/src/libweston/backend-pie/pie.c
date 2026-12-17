@@ -117,7 +117,7 @@ struct pie_output {
 	struct pie_frame_queue frames;
 	struct pie_atomic_tested tested;
 	enum pie_frame_path path;
-	struct wl_event_source *start_idle;
+	struct wl_event_source *start_idle, *busy_timer;
 	uint64_t submitted_at;
 	struct pie_busy_wait busy;
 	bool active, renderer_ready, full_damage, scanout_blocked, retry_repaint, modeset, reprobe_compose;
@@ -676,6 +676,13 @@ pie_acquire(struct pie_backend *b)
 }
 
 static void
+pie_start_busy_wait(struct pie_output *o)
+{
+	int delay = pie_busy_wait_start(&o->busy, pie_now());
+	wl_event_source_timer_update(o->busy_timer, delay);
+}
+
+static void
 pie_pending_failed(struct pie_output *o, uint32_t result)
 {
 	struct pie_backend *b = o->backend;
@@ -691,9 +698,11 @@ pie_pending_failed(struct pie_output *o, uint32_t result)
 	weston_presentation_feedback_discard_list(&o->base.feedback_list);
 	if (o->base.repaint_status == REPAINT_AWAITING_COMPLETION)
 		weston_output_repaint_failed(&o->base);
-	wl_event_source_timer_update(b->retry, result == GPUD_DISPLAY_EBUSY ||
-		result == GPUD_DISPLAY_ENOSPC || result == GPUD_DISPLAY_ENOMEM ?
-		(int)pie_busy_wait_start(&o->busy, pie_now()) : 1);
+	if (result == GPUD_DISPLAY_EBUSY || result == GPUD_DISPLAY_ENOSPC ||
+	    result == GPUD_DISPLAY_ENOMEM)
+		pie_start_busy_wait(o);
+	else
+		wl_event_source_timer_update(b->retry, 1);
 }
 
 static void
@@ -743,7 +752,7 @@ pie_handle_event(struct pie_backend *b, const struct gpud_display_event *e)
 		if (o->active && e->output_id == o->head->info.id &&
 		    (e->kind == GPUD_DISPLAY_PRESENTED || e->kind == GPUD_DISPLAY_DISCARDED) &&
 		    pie_busy_wait_event(&o->busy))
-			wl_event_source_timer_update(b->retry, 1);
+			wl_event_source_timer_update(o->busy_timer, 1);
 		if (!o->active || e->output_id != o->head->info.id || !o->frames.pending ||
 		    e->cookie != o->frames.pending->cookie) continue;
 		if (e->kind == GPUD_DISPLAY_DISCARDED) {
@@ -830,6 +839,35 @@ pie_events(int fd, uint32_t mask, void *data)
 	return b->event_count != 0;
 }
 
+static void
+pie_retry_output(struct pie_output *o)
+{
+	uint64_t now = pie_now();
+	if (!o->active || !pie_busy_wait_ready(&o->busy, now)) return;
+	if (pie_busy_wait_release(&o->busy, now) && !o->frames.pending &&
+	    o->base.repaint_status == REPAINT_AWAITING_COMPLETION)
+		weston_output_finish_frame(&o->base, NULL, WP_PRESENTATION_FEEDBACK_INVALID);
+	if (o->retry_repaint) {
+		o->retry_repaint = false;
+		weston_output_damage(&o->base);
+	}
+}
+
+static int
+pie_busy_retry(void *data)
+{
+	struct pie_output *o = data;
+	struct pie_backend *b = o->backend;
+	if (!o->active || b->shutting_down) return 0;
+	uint64_t delay = pie_busy_wait_next_ms(&o->busy, pie_now(), PIE_BUSY_WAIT_MS);
+	if (o->busy.waiting)
+		wl_event_source_timer_update(o->busy_timer, (int)delay);
+	else if (b->compositor->session_active && b->owned && !b->dead &&
+		 !b->needs_probe && !b->base.deferred)
+		pie_retry_output(o);
+	return 0;
+}
+
 static int
 pie_retry(void *data)
 {
@@ -857,20 +895,8 @@ pie_retry(void *data)
 		pie_try_disable(b, b->heads[i]);
 	if (b->dead || b->needs_probe) return 0;
 	if (b->base.deferred) weston_backend_clear_deferred(&b->base, b->compositor);
-	wl_list_for_each(o, &b->outputs, link) {
-		if (!o->active) continue;
-		if (pie_busy_wait_release(&o->busy, pie_now()) && !o->frames.pending &&
-		    o->base.repaint_status == REPAINT_AWAITING_COMPLETION)
-			weston_output_finish_frame(&o->base, NULL, WP_PRESENTATION_FEEDBACK_INVALID);
-		if (o->retry_repaint && pie_busy_wait_ready(&o->busy, pie_now())) {
-			o->retry_repaint = false;
-			weston_output_damage(&o->base);
-		}
-	}
-	uint64_t now = pie_now(), next = PIE_RETRY_MS;
 	wl_list_for_each(o, &b->outputs, link)
-		next = pie_busy_wait_next_ms(&o->busy, now, next);
-	if (next < PIE_RETRY_MS) wl_event_source_timer_update(b->retry, (int)next);
+		pie_retry_output(o);
 	return 0;
 }
 
@@ -1042,7 +1068,7 @@ pie_frame_add(struct pie_output *o, struct pie_frame *f, struct pie_import *impo
 	if (ret) {
 		if (f->direct && pie_import_cache_wait(ret)) {
 			o->path = pie_frame_choose(&o->frames, true, true);
-			wl_event_source_timer_update(o->backend->retry, 1);
+			pie_start_busy_wait(o);
 		} else if (f->direct && ret == GPUD_DISPLAY_ENOSPC) {
 			o->path = PIE_FRAME_COMPOSE;
 		}
@@ -1223,7 +1249,7 @@ pie_assign_planes(struct weston_output *base)
 			if (!added || ret) {
 				if (ret == GPUD_DISPLAY_EBUSY) {
 					o->path = pie_frame_choose(&o->frames, true, true);
-					wl_event_source_timer_update(b->retry, (int)pie_busy_wait_start(&o->busy, pie_now()));
+					pie_start_busy_wait(o);
 				}
 				if (ret) weston_log_scope_printf(b->log, "pie: %s: direct test result=%d\n", base->name, ret);
 				pie_frame_destroy(f);
@@ -1284,7 +1310,7 @@ pie_repaint(struct weston_output *base)
 	if (!b->owned || b->base.deferred || o->frames.pending) goto failed;
 	if (!f) f = pie_composed_frame(o);
 	if (!f) {
-		pie_busy_wait_start(&o->busy, pie_now());
+		pie_start_busy_wait(o);
 		goto failed;
 	}
 	pixman_region32_init(&damage);
@@ -1312,7 +1338,7 @@ pie_repaint(struct weston_output *base)
 failed:
 	pie_frame_destroy(f);
 	o->full_damage = o->retry_repaint = true;
-	wl_event_source_timer_update(b->retry, o->busy.waiting ? PIE_BUSY_WAIT_MS : 1);
+	if (!o->busy.waiting) wl_event_source_timer_update(b->retry, 1);
 	return -1;
 }
 
@@ -1601,6 +1627,16 @@ pie_enable_timer_arm(struct pie_backend *b)
 	return wl_event_source_timer_update(b->enable_timer, delay);
 }
 
+static void
+pie_cancel_busy_wait(struct pie_output *o)
+{
+	if (o->busy_timer) wl_event_source_timer_update(o->busy_timer, 0);
+	if (o->busy.held && !o->frames.pending &&
+	    o->base.repaint_status == REPAINT_AWAITING_COMPLETION)
+		weston_output_schedule_repaint_reset(&o->base);
+	pie_busy_wait_clear(&o->busy);
+}
+
 static int
 pie_output_enable(struct weston_output *base)
 {
@@ -1612,6 +1648,7 @@ pie_output_enable(struct weston_output *base)
 	const char *failed = "the renderer could not be set up";
 	int ret;
 	bool recoverable = false;
+	pie_cancel_busy_wait(output);
 	base->enable_retry = false;
 	if (!output->head)
 		return -1;
@@ -1637,7 +1674,6 @@ pie_output_enable(struct weston_output *base)
 	}
 	output->active = true;
 	output->modeset = output->full_damage = true;
-	pie_busy_wait_clear(&output->busy);
 	ret = pie_acquire(b);
 	failed = "the display could not be acquired";
 	if (ret > 0 && ret != GPUD_DISPLAY_EBUSY && ret != GPUD_DISPLAY_ESTALE) {
@@ -1714,12 +1750,12 @@ pie_output_deactivate(struct weston_output *base, bool disable)
 {
 	struct pie_output *output = container_of(base, struct pie_output, base);
 	struct pie_backend *b = output->backend;
+	pie_cancel_busy_wait(output);
 	struct pie_frame_queue frames = pie_frame_take(&output->frames);
 	if (disable && output->active && !output->head->replacing && b->owned && !b->shutting_down) {
 		output->head->disable_pending = true;
 		pie_try_disable(b, output->head);
 	}
-	pie_busy_wait_clear(&output->busy);
 	if (output->start_idle) { wl_event_source_remove(output->start_idle); output->start_idle = NULL; }
 	pie_frame_destroy(frames.proposed);
 	pie_retire(b, frames.current);
@@ -1768,6 +1804,7 @@ pie_output_destroy(struct weston_output *base)
 {
 	struct pie_output *output = container_of(base, struct pie_output, base);
 	pie_output_disable(base);
+	wl_event_source_remove(output->busy_timer);
 	weston_plane_release(&output->scanout_plane);
 	weston_output_release(base);
 	wl_list_remove(&output->link);
@@ -1782,6 +1819,12 @@ pie_output_create(struct weston_backend *backend, const char *name)
 	if (!output)
 		return NULL;
 	output->backend = b;
+	output->busy_timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(b->compositor->wl_display), pie_busy_retry, output);
+	if (!output->busy_timer) {
+		free(output);
+		return NULL;
+	}
 	weston_output_init(&output->base, b->compositor, name);
 	wl_list_init(&output->base.feedback_list);
 	weston_plane_init(&output->scanout_plane, b->compositor);
@@ -1801,12 +1844,12 @@ pie_session_changed(struct wl_listener *listener, void *data)
 {
 	struct pie_backend *b = container_of(listener, struct pie_backend, session_listener);
 	if (b->compositor->session_active) {
-		if (b->input_ready)
+		if (b->input_ready && !b->compositor->disable_input)
 			udev_input_enable(&b->input);
 		wl_event_source_timer_update(b->retry, 1);
 	} else {
 		weston_backend_set_deferred(&b->base);
-		if (b->input_ready)
+		if (b->input_ready && !b->compositor->disable_input)
 			udev_input_disable(&b->input);
 		struct pie_output *output;
 		wl_list_for_each(output, &b->outputs, link) output->retry_repaint = true;

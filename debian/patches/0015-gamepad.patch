@@ -1,0 +1,346 @@
+Description: Generate the PIE gamepad protocol and track seat focus and grabs
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-17
+---
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -1,3 +1,4 @@
++# Modified 2026-12-17: Require PIE protocols 2 and generate the gamepad bindings.
+ dep_scanner = dependency('wayland-scanner', native: true)
+ prog_scanner = find_program(dep_scanner.get_variable(pkgconfig: 'wayland_scanner'))
+ 
+@@ -59,7 +60,10 @@
+ if is_darwin
+-	dep_pie = dependency('pie-wayland-protocols', version: '>= 1', native: false)
++	dep_pie = dependency('pie-wayland-protocols', version: '>= 2', native: false)
+ 	dir_pie = dep_pie.get_variable(pkgconfig: 'pkgdatadir') / 'pie'
+-	generated_protocols += [ [ 'pie-iosurface-v1', 'pie' ] ]
++	generated_protocols += [
++		[ 'pie-iosurface-v1', 'pie' ],
++		[ 'pie-gamepad-v1', 'pie' ],
++	]
+ endif
+ 
+ foreach proto: generated_protocols
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -1,3 +1,4 @@
++# Modified 2026-12-15: Build the gamepad server bindings.
+ deps_libweston = [
+ 	dep_wayland_server,
+ 	dep_pixman,
+@@ -133,7 +134,11 @@
+ 
+ if is_darwin
+ 	config_h.set('HAVE_PIE_INPUT', '1')
+-	srcs_libweston += '../debian/src/libweston/pie-input.c'
++	srcs_libweston += [
++		'../debian/src/libweston/pie-input.c',
++		pie_gamepad_v1_protocol_c,
++		pie_gamepad_v1_server_protocol_h,
++	]
+ 	config_h.set('HAVE_PIE_IOSURFACE', '1')
+ 	srcs_libweston += [
+ 		'../debian/src/libweston/iosurface-buffer.c',
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -25,6 +25,8 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-14: Track PIE focus, keyboard state and shared pointer button dispatch. */
++/* Modified 2026-12-15: Update gamepad focus with keyboard focus. */
++/* Modified 2026-12-17: Time gamepad focus with uptime. Track grabs and keyboard removal. */
+ 
+ #include "config.h"
+ #ifdef HAVE_PIE_INPUT
+@@ -406,6 +408,9 @@
+ 		container_of(listener, struct weston_keyboard,
+ 			     focus_resource_listener);
+ 
++#ifdef HAVE_PIE_INPUT
++	weston_pie_input_surface_destroyed(keyboard->seat, data);
++#endif
+ 	weston_keyboard_set_focus(keyboard, NULL);
+ }
+ 
+@@ -1705,18 +1710,55 @@
+ 	wl_signal_emit(&tool->focus_signal, tool);
+ }
+ 
++#ifdef HAVE_PIE_INPUT
++static const struct weston_pointer_grab_interface locked_pointer_grab_interface;
++static const struct weston_pointer_grab_interface confined_pointer_grab_interface;
++#endif
++
++static void
++pie_update_grabs(struct weston_seat *seat)
++{
++#ifdef HAVE_PIE_INPUT
++	if (!weston_pie_input_for_seat(seat))
++		return;
++
++	struct weston_keyboard *kbd = weston_seat_get_keyboard(seat);
++	struct weston_pointer *pointer = weston_seat_get_pointer(seat);
++	struct weston_touch *touch = weston_seat_get_touch(seat);
++	struct weston_tablet *tablet;
++	struct weston_tablet_tool *tool;
++	bool grabbed = (kbd && kbd->grab != &kbd->default_grab &&
++			kbd->grab != &kbd->input_method_grab) ||
++		(pointer && pointer->grab != &pointer->default_grab &&
++		 pointer->grab->interface != &locked_pointer_grab_interface &&
++		 pointer->grab->interface != &confined_pointer_grab_interface) ||
++		(touch && touch->grab != &touch->default_grab);
++
++	wl_list_for_each(tool, &seat->tablet_tool_list, link)
++		if (tool->grab != &tool->default_grab)
++			grabbed = true;
++	wl_list_for_each(tablet, &seat->tablet_list, link)
++		wl_list_for_each(tool, &tablet->tool_list, link)
++			if (tool->grab != &tool->default_grab)
++				grabbed = true;
++	weston_pie_input_grab(seat, grabbed);
++#endif
++}
++
+ WL_EXPORT void
+ weston_tablet_tool_start_grab(struct weston_tablet_tool *tool,
+ 			      struct weston_tablet_tool_grab *grab)
+ {
+ 	tool->grab = grab;
+ 	grab->tool = tool;
++	pie_update_grabs(tool->seat);
+ }
+ 
+ WL_EXPORT void
+ weston_tablet_tool_end_grab(struct weston_tablet_tool *tool)
+ {
+ 	tool->grab = &tool->default_grab;
++	pie_update_grabs(tool->seat);
+ }
+ 
+ static void
+@@ -2222,8 +2264,13 @@
+ 		surface = NULL;
+ 
+ #ifdef HAVE_PIE_INPUT
+-	if (keyboard->focus != surface)
+-		weston_pie_input_default_focus(seat->compositor, surface);
++	struct timespec now;
++	bool changing = seat->keyboard_device_count && keyboard->focus != surface;
++	if (changing) {
++		clock_gettime(CLOCK_UPTIME_RAW, &now);
++		if (keyboard->focus)
++			weston_pie_input_keyboard_focus(seat, NULL, &now);
++	}
+ #endif
+ 	focus_resource_list = &keyboard->focus_resource_list;
+ 
+@@ -2268,6 +2315,10 @@
+ 						 &keyboard->focus_resource_listener);
+ 
+ 	keyboard->focus = surface;
++#ifdef HAVE_PIE_INPUT
++	if (changing && surface)
++		weston_pie_input_keyboard_focus(seat, surface, &now);
++#endif
+ 	wl_signal_emit(&keyboard->focus_signal, keyboard);
+ }
+ 
+@@ -2278,12 +2329,14 @@
+ {
+ 	keyboard->grab = grab;
+ 	grab->keyboard = keyboard;
++	pie_update_grabs(keyboard->seat);
+ }
+ 
+ WL_EXPORT void
+ weston_keyboard_end_grab(struct weston_keyboard *keyboard)
+ {
+ 	keyboard->grab = &keyboard->default_grab;
++	pie_update_grabs(keyboard->seat);
+ }
+ 
+ static void
+@@ -2298,6 +2351,7 @@
+ {
+ 	pointer->grab = grab;
+ 	grab->pointer = pointer;
++	pie_update_grabs(pointer->seat);
+ 	pointer->grab->interface->focus(pointer->grab);
+ }
+ 
+@@ -2305,6 +2359,7 @@
+ weston_pointer_end_grab(struct weston_pointer *pointer)
+ {
+ 	pointer->grab = &pointer->default_grab;
++	pie_update_grabs(pointer->seat);
+ 	pointer->grab->interface->focus(pointer->grab);
+ }
+ 
+@@ -2319,12 +2374,14 @@
+ {
+ 	touch->grab = grab;
+ 	grab->touch = touch;
++	pie_update_grabs(touch->seat);
+ }
+ 
+ WL_EXPORT void
+ weston_touch_end_grab(struct weston_touch *touch)
+ {
+ 	touch->grab = &touch->default_grab;
++	pie_update_grabs(touch->seat);
+ }
+ 
+ static void
+@@ -4350,6 +4407,9 @@
+ 	seat->keyboard_device_count--;
+ 	assert(seat->keyboard_device_count >= 0);
+ 	if (seat->keyboard_device_count == 0) {
++#ifdef HAVE_PIE_INPUT
++		weston_pie_input_fallback_focus(seat, seat->keyboard_state->focus);
++#endif
+ 		weston_keyboard_set_focus(seat->keyboard_state, NULL);
+ 		weston_keyboard_cancel_grab(seat->keyboard_state);
+ 		weston_keyboard_reset_state(seat->keyboard_state);
+@@ -4408,9 +4468,11 @@
+ WL_EXPORT void
+ weston_seat_release_tablet_tool(struct weston_tablet_tool *tool)
+ {
++	struct weston_seat *seat = tool->seat;
+ 	wl_signal_emit(&tool->removed_signal, tool);
+ 
+ 	weston_tablet_tool_destroy(tool);
++	pie_update_grabs(seat);
+ }
+ 
+ WL_EXPORT void
+@@ -4528,6 +4590,9 @@
+ 	struct weston_tablet *tablet, *tmp;
+ 	struct weston_tablet_tool *tool, *tmp_tool;
+ 
++#ifdef HAVE_PIE_INPUT
++	weston_pie_input_seat_removed(seat);
++#endif
+ 	wl_resource_for_each(resource, &seat->base_resource_list) {
+ 		wl_resource_set_user_data(resource, NULL);
+ 	}
+@@ -4784,6 +4849,10 @@
+ {
+ 	struct weston_keyboard *keyboard = weston_seat_get_keyboard(seat);
+ 
++#ifdef HAVE_PIE_INPUT
++	if (!keyboard)
++		weston_pie_input_fallback_focus(seat, surface);
++#endif
+ 	if (keyboard && keyboard->focus != surface) {
+ 		weston_keyboard_set_focus(keyboard, surface);
+ 		wl_data_device_set_keyboard_focus(seat);
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -23,6 +23,7 @@
+  * DEALINGS IN THE SOFTWARE.
+  */
+ /* Modified 2026-12-14: Handle output loss and configure gamepad window selection. */
++/* Modified 2026-12-17: Restore and clear gamepad focus on keyboardless seats. */
+ 
+ #include "config.h"
+ 
+@@ -641,12 +642,12 @@
+ 		wl_list_insert(&shell->compositor->seat_list,
+ 			       &state->seat->link);
+ 
+-		if (!keyboard)
+-			continue;
+-
+ 		surface = state->keyboard_focus;
+ 
+-		weston_keyboard_set_focus(keyboard, surface);
++		if (keyboard)
++			weston_keyboard_set_focus(keyboard, surface);
++		else
++			weston_seat_set_keyboard_focus(state->seat, surface);
+ 	}
+ 
+ 	/* For any remaining seats that we don't have a focus state
+@@ -657,10 +658,10 @@
+ 
+ 		wl_list_insert(&shell->compositor->seat_list, &seat->link);
+ 
+-		if (!keyboard)
+-			continue;
+-
+-		weston_keyboard_set_focus(keyboard, NULL);
++		if (keyboard)
++			weston_keyboard_set_focus(keyboard, NULL);
++		else
++			weston_seat_set_keyboard_focus(seat, NULL);
+ 	}
+ }
+ 
+@@ -754,8 +755,13 @@
+ 		struct weston_keyboard *keyboard =
+ 			weston_seat_get_keyboard(seat);
+ 
+-		if (!keyboard)
++		if (!keyboard) {
++#ifdef HAVE_PIE_INPUT
++			if (weston_pie_input_fallback(seat) == surface)
++				weston_seat_set_keyboard_focus(seat, NULL);
++#endif
+ 			continue;
++		}
+ 
+ 		focus = weston_surface_get_main_surface(keyboard->focus);
+ 		if (focus == surface)
+@@ -3591,10 +3597,10 @@
+ 		struct weston_keyboard *keyboard =
+ 			weston_seat_get_keyboard(seat);
+ 
+-		if (!keyboard)
+-			continue;
+-
+-		weston_keyboard_set_focus(keyboard, NULL);
++		if (keyboard)
++			weston_keyboard_set_focus(keyboard, NULL);
++		else
++			weston_seat_set_keyboard_focus(seat, NULL);
+ 	}
+ }
+ 
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -25,6 +25,7 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-14: Declare repaint timing, animation cleanup and PIE button dispatch. */
++/* Modified 2026-12-17: Declare PIE gamepad focus and seat hooks. */
+ 
+ #ifndef LIBWESTON_INTERNAL_H
+ #define LIBWESTON_INTERNAL_H
+@@ -895,6 +896,25 @@
+ #ifdef HAVE_PIE_INPUT
+ void
+ weston_pie_input_button_dispatch(struct weston_pie_input *input, bool begin);
++
++struct weston_pie_input *
++weston_pie_input_for_seat(struct weston_seat *seat);
++
++void
++weston_pie_input_seat_removed(struct weston_seat *seat);
++
++void
++weston_pie_input_keyboard_focus(struct weston_seat *seat, struct weston_surface *surface,
++				const struct timespec *time);
++
++void
++weston_pie_input_surface_destroyed(struct weston_seat *seat, struct wl_resource *surface);
++
++void
++weston_pie_input_fallback_focus(struct weston_seat *seat, struct weston_surface *surface);
++
++void
++weston_pie_input_grab(struct weston_seat *seat, bool grabbed);
+ #endif
+ 
+ void

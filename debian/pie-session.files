@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026 The Blueberry Pie OS Authors
-System/Library/LaunchDaemons/com.blueberrypieos.weston.plist
+etc/xdg/weston/weston.ini
+usr/share/applications
+usr/share/wayland-sessions
+usr/share/weston/background.png
+usr/share/weston/pattern.png
+usr/share/weston/icon_ivi_simple-shm.png
+usr/share/weston/icon_ivi_simple-egl.png
+usr/share/weston/icon_terminal.png
 DEBIAN

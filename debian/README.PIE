@@ -5,9 +5,22 @@ Weston on PIE
 
 Desktop
 
-pie-weston and the pie-session boot job use /etc/xdg/weston/weston.ini.
-The default is desktop-shell.so with a top panel and a solid background.
+Install pie-session for the default /etc/xdg/weston/weston.ini,
+desktop launchers and backgrounds. The default shell is desktop-shell.so
+with a top panel and a solid background.
 Use a keyboard and mouse on a Pi or a gamepad on a handheld.
+
+pie-login starts pie-weston as the login user. The desktop shell,
+keyboard and apps inherit that user. The user owns XDG_RUNTIME_DIR,
+the Wayland socket and its lock file. pie-weston checks that the directory
+exists, belongs to the caller and has mode 0700. It starts the PIE backend
+and passes extra arguments to Weston. The greeter uses kiosk-shell.so
+with its own configuration.
+
+pie-login sets SEATD_SOCK for the session. pie-weston selects
+LIBSEAT_BACKEND=seatd. Both libinput and the gamepad reader open devices
+through the same libseat seat. Weston closes pads on seat disable and
+reads their current state on enable.
 
 | Gamepad                    | Desktop action                         |
 |----------------------------|----------------------------------------|
@@ -32,12 +45,28 @@ The gamepad uses the shell binding modifier. The default is Super.
 Super+Tab opens the switcher until you release Super. In either mode,
 use the arrow keys or Tab to choose, Enter to open or Escape to cancel.
 
-Gamepad pointer controls pause while a fullscreen window has keyboard
-focus. MODE and the switch chord stay available. The switcher pauses
-the gamepad pointer and deactivates the focused window until it closes.
+Weston reads the gamepads. Apps call pie_gamepad_manager_v1.get_seat
+with a wl_seat to create a pie_gamepad_seat_v1. Gamepad input follows
+keyboard focus, including the intended focus on a keyboardless seat.
+A compositor grab suspends gamepad focus until the grab ends.
+Before leave or removed, Weston releases buttons still reported down,
+resets each displaced axis and sends a frame. Stick and hat axes rest at
+the midpoint rounded toward zero. Other axes rest at their minimum.
+Destroying the focused surface ends focus silently. Destroying the
+gamepad seat, releasing its wl_seat or removing the seat global makes
+its gamepads inert. The app destroys each inert object.
+After enter, Weston sends the current values of displaced axes and a frame.
+A button held at enter stays hidden until its next press.
+Gamepad, keyboard and pointer events use milliseconds of uptime.
+Focus changes and queued events use the same clock in microseconds.
+Time spent suspended leaves this clock unchanged.
+The virtual pointer pauses while that app has a gamepad seat.
+Other apps can use the pointer in both windowed and fullscreen mode.
+Weston keeps MODE. On pads that use Select and Start for the switcher,
+Weston keeps the chord. It delivers both edges of a solo tap at release
+time. The original press time determines which objects receive the tap.
+The switcher pauses the pointer and deactivates the focused window.
 Outside the switcher, Escape goes to clients.
-Direct evdev readers can still see gamepad events on kernels that lack
-input focus gating.
 
 Panel launchers
 
@@ -58,18 +87,22 @@ the terminal.
 
 Display service
 
-Run pie-weston as root with the version 1 display service running.
-It imports scanout buffers and submits complete atomic output states.
+pie-login authorizes the session leader's PID with piedisplay 2.
+The first successful display acquisition records Weston's PID version.
+Later acquisitions must match both the PID and the recorded version.
+Weston imports scanout buffers and submits complete atomic output states.
 It retains display ownership through hotplug and releases it on shutdown.
 Imported buffers remain valid through a resource reprobe.
 Old output buffers stay held until their retirement is confirmed.
 At start Weston waits up to 10 s for the display service.
 When the service stops or the session dies, Weston keeps its clients.
-It waits for the service, acquires the display again and redraws.
+It retries display acquisition and redraws when it succeeds.
+A service restart requires fresh authorization.
 Each output keeps its old frames until retirement is confirmed or a new
 session presents on that connector.
-The default runtime directory is /tmp/pie-weston-0.
-The log is /var/log/pie-weston.log.
+The runtime directory is /var/run/user/UID.
+The default log is $XDG_RUNTIME_DIR/pie-weston.log.
+Set PIE_WESTON_LOG to select a different file.
 The pie log scope records hotplug generations and whether they need a probe.
 Notifications for an enumerated or older generation keep the output active.
 Display releases log the session and the reason for returning ownership.
@@ -91,9 +124,9 @@ The pie log scope has one line per try.
 An output uses the current mode the display service reports. If unset,
 it uses the preferred mode, then a mode of 50 Hz or more, then the largest.
 
-Run clients from another terminal.
+Run clients from a terminal as the login user.
 
-  export XDG_RUNTIME_DIR=/tmp/pie-weston-0 WAYLAND_DISPLAY=wayland-0
+  export XDG_RUNTIME_DIR=/var/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0
   weston-simple-iosurface
   weston-simple-iosurface --size 320x240 --frames 600
   weston-simple-shm
@@ -121,23 +154,23 @@ PRESENTED reports refresh zero. Fast copies are capped at the output mode rate,
 or 60 Hz if the rate is unknown. Slow copies run at their own pace.
 On a copy plane that the CPU reads, the composite buffers are cached.
 
-Boot session
+Session upgrades
 
-Install pie-session to enable the launchd job for Weston.
-The package requires init 8 and piedisplay 1.
-Its postinst loads the job when kextstat reports PIEGfx loaded.
-If the driver is missing, load PIEGfx and configure pie-session again,
-or reboot.
-Configuration waits for pending removal before loading the job.
-It reloads a job listed with a dash for its PID or with changed settings.
-Only configuration records the plist. Missing or unreadable history
-causes one reload of an existing job.
-An aborted upgrade, removal or deconfiguration restores the previous
-registration. The scripts check the registration even during a restart.
-Launchd handles startup and restarts through RunAtLoad and KeepAlive.
-The display job runs /usr/sbin/pie-gpud run.
-The backend accepts both console recovery and direct ownership.
-Removing pie-session unloads Weston.
-The boot job belongs to pie-session.
+pie-session depends on pielogin 1 or later. During an upgrade from
+16.0.1+ds1-1, the running desktop and its terminal stay open.
+Before unpacking, pie-session records the running job's PID in
+/var/run/pie-weston-legacy. Unpacking removes the
+com.blueberrypieos.weston plist. The old job stays registered until reboot.
+
+Configuring pie-login registers com.blueberrypieos.login.
+The new session waits while the old plist or PID file exists.
+This keeps input and display access with the running desktop.
+If launchd restarts the old job, the root launcher creates
+/var/run/pie-weston-retired and waits for shutdown. The new session
+can then start Weston as the login user.
+
+Configuring pie-session clears the old records in /var/db/pie-session.
+Finish the upgrade and reboot. Boot clears both files in /var/run.
+Only pie-login starts the desktop.
 
 The kiosk shell and headless backend are also available.

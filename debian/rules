@@ -39,6 +39,7 @@ MESON_OPTIONS := -Dbackend-pie=true -Dbackend-default=pie -Dbackend-headless=tru
 $(OBJ)/.configured:
 	test "$$($(PIE_PKG_CONFIG) --variable=pkgdatadir pie-wayland-protocols)" = "$(SYSROOT)/usr/share/pie-wayland-protocols"
 	test -f "$(SYSROOT)/usr/share/pie-wayland-protocols/pie/pie-iosurface-v1.xml"
+	test -f "$(SYSROOT)/usr/share/pie-wayland-protocols/pie/pie-gamepad-v1.xml"
 	mkdir -p $(OBJ)
 	$(file >$(W)/native.ini,$(NATIVE_FILE))
 	meson setup $(OBJ) $(SRCROOT) --cross-file $(MESON_CROSS) --prefix=/usr \
@@ -60,9 +61,7 @@ install: $(OBJ)/.built
 	install -Dm644 -t $(ROOT)/usr/share/applications $(SRCROOT)/debian/*.desktop
 	install -Dm644 $(SRCROOT)/debian/weston.ini $(ROOT)/etc/xdg/weston/weston.ini
 	install -Dm644 $(SRCROOT)/debian/README.PIE $(ROOT)/usr/share/doc/weston/README.PIE
-	install -Dm644 $(SRCROOT)/debian/com.blueberrypieos.weston.plist $(ROOT)/System/Library/LaunchDaemons/com.blueberrypieos.weston.plist
+	install -Dm755 $(SRCROOT)/debian/pie-session.preinst $(ROOT)/DEBIAN/preinst
 	install -Dm755 $(SRCROOT)/debian/pie-session.postinst $(ROOT)/DEBIAN/postinst
-	install -Dm755 $(SRCROOT)/debian/pie-session.prerm $(ROOT)/DEBIAN/prerm
-	install -Dm755 $(SRCROOT)/debian/pie-session.postrm $(ROOT)/DEBIAN/postrm
 
 .PHONY: install

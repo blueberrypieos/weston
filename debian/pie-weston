@@ -2,35 +2,41 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026 The Blueberry Pie OS Authors
 # Usage: pie-weston [WESTON-OPTION...]
-# Clients use XDG_RUNTIME_DIR=/tmp/pie-weston-0 and WAYLAND_DISPLAY=wayland-0.
+# XDG_RUNTIME_DIR and SEATD_SOCK come from pie-login.
 # PIE_WESTON_LOG selects the log file.
 
 set -eu
-if [ "$(id -u)" != 0 ]; then
-	echo 'pie-weston: run as root' >&2
-	exit 1
-fi
 umask 077
-XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/pie-weston-0}
-case "$XDG_RUNTIME_DIR" in
+owner=$(id -u)
+if [ "$owner" = 0 ]; then
+	if [ "$PPID" = 1 ]; then
+		echo 'pie-weston: legacy root job waiting for reboot' >&2
+		touch /var/run/pie-weston-retired || true
+		while :; do
+			sleep 86400
+		done
+	fi
+	echo 'pie-weston: run as the login user' >&2
+	exit 1
+fi
+case "${XDG_RUNTIME_DIR:-}" in
 	/*) ;;
-	*) echo 'pie-weston: runtime directory must be an absolute path' >&2; exit 1 ;;
+	*) echo 'pie-weston: XDG_RUNTIME_DIR must be an absolute path' >&2; exit 1 ;;
 esac
-if [ -L "$XDG_RUNTIME_DIR" ]; then
-	echo 'pie-weston: runtime directory is a symlink' >&2
-	exit 1
-fi
-if [ ! -e "$XDG_RUNTIME_DIR" ]; then
-	mkdir -m700 "$XDG_RUNTIME_DIR"
-fi
-if [ ! -d "$XDG_RUNTIME_DIR" ] || [ "$(stat -f %u "$XDG_RUNTIME_DIR")" != 0 ] ||
+while [ "${XDG_RUNTIME_DIR%/}" != "$XDG_RUNTIME_DIR" ]; do
+	XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR%/}
+done
+if [ -L "$XDG_RUNTIME_DIR" ] || [ ! -d "$XDG_RUNTIME_DIR" ] ||
+   [ "$(stat -f %u "$XDG_RUNTIME_DIR")" != "$owner" ] ||
    [ "$(stat -f %Lp "$XDG_RUNTIME_DIR")" != 700 ]; then
-	echo 'pie-weston: runtime directory must be owned by root with mode 0700' >&2
+	echo "pie-weston: runtime directory must be owned by uid $owner with mode 0700" >&2
 	exit 1
 fi
-export XDG_RUNTIME_DIR
-export LIBSEAT_BACKEND=noop
-export SHELL=${SHELL:-/bin/sh}
-log=${PIE_WESTON_LOG:-/var/log/pie-weston.log}
+while { [ -e /System/Library/LaunchDaemons/com.blueberrypieos.weston.plist ] ||
+        [ -e /var/run/pie-weston-legacy ]; } && [ ! -e /var/run/pie-weston-retired ]; do
+	sleep 1
+done
+export LIBSEAT_BACKEND=seatd
+log=${PIE_WESTON_LOG:-$XDG_RUNTIME_DIR/pie-weston.log}
 exec /usr/bin/weston --backend=pie --renderer=pixman \
 	--socket=wayland-0 --logger-scopes=log,pie --log="$log" "$@"
