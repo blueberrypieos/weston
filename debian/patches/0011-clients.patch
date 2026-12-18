@@ -1,8 +1,9 @@
 Description: Build the PIE IOSurface and Vulkan clients and select capture tools
  Recreate Vulkan swapchains when allocation feedback changes.
+ Report swapchains and frame rates. Use opaque fullscreen windows.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-14
+Last-Update: 2026-12-17
 ---
 --- a/clients/meson.build
 +++ b/clients/meson.build
@@ -126,15 +127,17 @@ Last-Update: 2026-12-14
 +endif
 --- a/clients/simple-vulkan.c
 +++ b/clients/simple-vulkan.c
-@@ -26,6 +26,7 @@
+@@ -26,6 +26,9 @@
   * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
   * DEALINGS IN THE SOFTWARE.
   */
 +/* Modified 2026-12-14: Recreate Vulkan swapchains on allocation feedback changes. */
++/* Modified 2026-12-17: Check Vulkan results. Log and recreate swapchains.
++ * Flush frame rates and make fullscreen windows opaque. */
  
  #include "config.h"
  
-@@ -357,7 +358,11 @@
+@@ -357,7 +360,11 @@
  		swapchain_create_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
  
  	swapchain_create_info.presentMode = window->vk.present_mode;
@@ -147,7 +150,7 @@ Last-Update: 2026-12-14
  
  	vkGetSwapchainImagesKHR(window->vk.dev, window->vk.swapchain,
  			&window->vk.image_count, NULL);
-@@ -1532,6 +1537,7 @@
+@@ -1532,6 +1539,7 @@
                                 window->frames,
                                 benchmark_interval,
                                 (float) window->frames / benchmark_interval);
@@ -155,7 +158,7 @@ Last-Update: 2026-12-14
  		}
  		window->frames = 0;
  		if (window->toggled_tearing)
-@@ -1583,11 +1589,13 @@
+@@ -1583,11 +1591,13 @@
  	uint32_t image_index;
  	result = vkAcquireNextImageKHR(window->vk.dev, window->vk.swapchain, UINT64_MAX,
  				       frame->image_acquired, VK_NULL_HANDLE, &image_index);
@@ -171,7 +174,7 @@ Last-Update: 2026-12-14
  
  	vkResetFences(window->vk.dev, 1, &frame->fence);
  
-@@ -1634,14 +1642,13 @@
+@@ -1634,13 +1644,11 @@
  		result = vkQueuePresentKHR(window->vk.queue, &present_info);
  	}
  
@@ -186,11 +189,9 @@ Last-Update: 2026-12-14
 -	} else if (result != VK_SUCCESS) {
 -		assert(0);
  	}
-+	check_vk_success(result, "vkQueuePresentKHR");
  
  	window->frames++;
- 	window->vk.frame_index = (window->vk.frame_index + 1) % MAX_CONCURRENT_FRAMES;
-@@ -2074,8 +2081,10 @@
+@@ -2074,8 +2082,10 @@
  		else if (strcmp("-p", argv[i]) == 0 && i+1 < argc) {
  			window.vk.present_mode = atoi(argv[++i]);
  			assert(window.vk.present_mode >= 0 && window.vk.present_mode < 4);

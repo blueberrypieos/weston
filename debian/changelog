@@ -1,3 +1,18 @@
+weston (16.0.1+ds1-3) blueberry-pie-os; urgency=medium
+
+  * Reduce repaint cost for large client IOSurfaces.
+  * Limit IOSurface dimensions, backing storage and queued buffers per client.
+    Check row strides and single-plane layouts.
+  * Track timeline notifications through cancellation errors.
+    Release Mach rights on errors.
+  * Keep frames on other outputs when one output waits for scanout.
+  * Retry repaints after an IOSurface read fails. Present the frame when
+    the read succeeds. Drop the image after five consecutive failures.
+  * Convert raw and byte-swapped DRM formats in the client helper.
+    Check the format, modifier and layout before registering the IOSurface.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 17 Dec 2026 00:00:00 +0000
+
 weston (16.0.1+ds1-2) blueberry-pie-os; urgency=medium
 
   * Order pie_gamepad_v1 focus changes around keyboard focus events.

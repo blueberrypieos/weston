@@ -1,21 +1,23 @@
 Description: Track IOSurface buffers and queue synchronized surface updates
  Generate the PIE protocol bindings and build the buffer implementation.
  Check each queued child on its current output at presentation time.
+ Track queued client buffers through state changes.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-14
+Last-Update: 2026-12-17
 ---
 --- a/include/libweston/libweston.h
 +++ b/include/libweston/libweston.h
-@@ -24,6 +24,7 @@
+@@ -24,6 +24,8 @@
   * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   * SOFTWARE.
   */
 +/* Modified 2026-12-14: Declare IOSurface, subsurface commit, display and input state. */
++/* Modified 2026-12-17: Declare IOSurface queue, subsurface commit, display and input state. */
  
  #ifndef _WAYLAND_SYSTEM_COMPOSITOR_H_
  #define _WAYLAND_SYSTEM_COMPOSITOR_H_
-@@ -102,6 +103,16 @@
+@@ -102,6 +104,16 @@
  struct weston_output_color_outcome;
  struct weston_tearing_control;
  struct di_info;
@@ -32,7 +34,7 @@ Last-Update: 2026-12-14
  
  enum weston_keyboard_modifier {
  	MODIFIER_CTRL = (1 << 0),
-@@ -1673,6 +1684,7 @@
+@@ -1673,6 +1685,7 @@
  	WESTON_BUFFER_DMABUF,
  	WESTON_BUFFER_RENDERER_OPAQUE,
  	WESTON_BUFFER_SOLID,
@@ -40,7 +42,7 @@ Last-Update: 2026-12-14
  };
  
  struct weston_buffer {
-@@ -1687,6 +1699,7 @@
+@@ -1687,6 +1700,7 @@
  		void *dmabuf;
  		void *legacy_buffer;
  		struct weston_solid_buffer_values solid;
@@ -48,7 +50,7 @@ Last-Update: 2026-12-14
  	};
  
  	int32_t width, height;
-@@ -1954,6 +1967,11 @@
+@@ -1954,6 +1968,11 @@
  	/* zwp_surface_synchronization_v1.set_acquire_fence */
  	int acquire_fence_fd;
  
@@ -60,7 +62,15 @@ Last-Update: 2026-12-14
  	/* zwp_surface_synchronization_v1.get_release */
  	struct weston_buffer_release_reference buffer_release_ref;
  
-@@ -2135,6 +2153,21 @@
+@@ -1979,6 +1998,7 @@
+ 	/* wp_fifo_v1 */
+ 	bool fifo_barrier;
+ 	bool fifo_wait;
++	bool iosurface_queued;
+ 
+ 	/* commit_timing_v1 */
+ 	struct weston_commit_timing_target update_time;
+@@ -2135,6 +2155,21 @@
  	int acquire_fence_fd;
  	struct weston_buffer_release_reference buffer_release_ref;
  
@@ -72,7 +82,7 @@ Last-Update: 2026-12-14
 +
 +	uint64_t iosurface_commit_serial;
 +
-+	uint64_t iosurface_applied_gpu;
++	uint64_t iosurface_reserved;
 +
 +	struct pie_iosurface_feedback *iosurface_feedback;
 +
@@ -82,7 +92,7 @@ Last-Update: 2026-12-14
  	struct weston_dmabuf_feedback *dmabuf_feedback;
  
  	enum weston_hdcp_protection desired_protection;
-@@ -2214,11 +2247,13 @@
+@@ -2214,11 +2249,13 @@
  
  	bool synchronized;
  	bool effectively_synchronized;
@@ -294,7 +304,15 @@ Last-Update: 2026-12-14
  
 --- a/libweston/surface-state.c
 +++ b/libweston/surface-state.c
-@@ -33,6 +33,9 @@
+@@ -26,6 +26,7 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-14: Queue synchronized content, timing, positions and stacking on IOSurface timelines. */
++/* Modified 2026-12-17: Track queued IOSurfaces through state changes. */
+ 
+ #include "config.h"
+ 
+@@ -33,6 +34,9 @@
  #include <libweston/commit-timing.h>
  #include <libweston/fifo.h>
  #include "libweston-internal.h"
@@ -304,7 +322,7 @@ Last-Update: 2026-12-14
  
  #include "backend.h"
  #include "color-representation.h"
-@@ -81,7 +84,21 @@
+@@ -81,7 +85,21 @@
  	struct wl_list content_update_list; /* weston_content_update::link */
  };
  
@@ -326,7 +344,7 @@ Last-Update: 2026-12-14
  	struct weston_transaction *transaction;
  	struct weston_surface *surface;
  	struct weston_surface_state state;
-@@ -151,6 +168,11 @@
+@@ -151,6 +169,12 @@
  
  	state->acquire_fence_fd = -1;
  
@@ -334,21 +352,22 @@ Last-Update: 2026-12-14
 +	state->acquire_point = 0;
 +	state->release_timeline = NULL;
 +	state->release_point = 0;
++	state->iosurface_queued = false;
 +
  	state->desired_protection = WESTON_HDCP_DISABLE;
  	state->protection_mode = WESTON_SURFACE_PROTECTION_MODE_RELAXED;
  
-@@ -193,6 +215,9 @@
+@@ -188,6 +212,9 @@
+ 	pixman_region32_fini(&state->damage_surface);
+ 	pixman_region32_fini(&state->damage_buffer);
  
- 	fd_clear(&state->acquire_fence_fd);
- 	weston_buffer_release_reference(&state->buffer_release_ref, NULL);
 +#ifdef HAVE_PIE_IOSURFACE
 +	pie_iosurface_state_fini(state);
 +#endif
+ 	weston_buffer_reference(&state->buffer_ref, NULL,
+ 				BUFFER_WILL_NOT_BE_ACCESSED);
  
- 	weston_color_profile_unref(state->color_profile);
- 	state->color_profile = NULL;
-@@ -282,6 +307,49 @@
+@@ -282,6 +309,49 @@
  	return status;
  }
  
@@ -398,7 +417,7 @@ Last-Update: 2026-12-14
  static void
  weston_surface_apply_subsurface_order(struct weston_surface *surface)
  {
-@@ -376,7 +444,8 @@
+@@ -376,7 +446,8 @@
  
  static enum weston_surface_status
  weston_surface_apply_state(struct weston_surface *surface,
@@ -408,18 +427,17 @@ Last-Update: 2026-12-14
  {
  	WESTON_TRACE_ANNOTATE_FUNC(("surface state flow", &state->flow));
  	struct weston_view *view;
-@@ -409,6 +478,10 @@
+@@ -409,6 +480,9 @@
  		/* zwp_surface_synchronization_v1.get_release */
  		weston_buffer_release_move(&surface->buffer_release_ref,
  					   &state->buffer_release_ref);
 +#ifdef HAVE_PIE_IOSURFACE
-+
 +		pie_iosurface_surface_apply(surface, state);
 +#endif
  
  		status |= weston_surface_attach(surface, state, status);
  	} else if (status & WESTON_SURFACE_DIRTY_SIZE && surface->buffer_ref.buffer) {
-@@ -533,8 +606,14 @@
+@@ -533,8 +607,14 @@
  
  	wl_signal_emit(&surface->commit_signal, surface);
  
@@ -436,7 +454,7 @@ Last-Update: 2026-12-14
  
  	/* Surface is now quiescent */
  	surface->is_unmapping = false;
-@@ -578,20 +657,32 @@
+@@ -578,20 +658,32 @@
  }
  
  static void
@@ -471,7 +489,7 @@ Last-Update: 2026-12-14
  }
  
  
-@@ -633,7 +724,7 @@
+@@ -633,7 +725,7 @@
  	struct weston_subsurface *sub;
  	enum weston_surface_status status;
  
@@ -480,23 +498,21 @@ Last-Update: 2026-12-14
  
  	weston_surface_schedule_repaint(surface, status);
  
-@@ -692,6 +783,10 @@
- 		/* zwp_surface_synchronization_v1.get_release */
- 		weston_buffer_release_move(&dst->buffer_release_ref,
- 					   &src->buffer_release_ref);
+@@ -681,6 +773,9 @@
+ 	weston_presentation_feedback_discard_list(&dst->feedback_list);
+ 
+ 	if (src->status & WESTON_SURFACE_DIRTY_BUFFER) {
 +#ifdef HAVE_PIE_IOSURFACE
-+
 +		pie_iosurface_state_move(dst, src);
 +#endif
- 	}
- 	dst->desired_protection = src->desired_protection;
- 	dst->protection_mode = src->protection_mode;
-@@ -740,6 +835,15 @@
+ 		weston_buffer_reference(&dst->buffer_ref,
+ 					src->buffer_ref.buffer,
+ 					src->buffer_ref.buffer ?
+@@ -740,6 +835,14 @@
  weston_surface_find_parent_transaction_queue(struct weston_compositor *comp,
  					     struct weston_surface *surface)
  {
 +#ifdef HAVE_PIE_IOSURFACE
-+
 +	struct weston_content_update *last;
 +
 +	if (!surface->transaction_count)
@@ -507,7 +523,7 @@ Last-Update: 2026-12-14
  	struct weston_transaction_queue *tq;
  	struct weston_transaction *tr;
  	struct weston_content_update *cu;
-@@ -753,11 +857,17 @@
+@@ -753,11 +856,17 @@
  	}
  
  	return NULL;
@@ -525,7 +541,7 @@ Last-Update: 2026-12-14
  	wl_list_remove(&cu->link);
  	weston_surface_state_fini(&cu->state);
  	wl_list_remove(&cu->surface_destroy_listener.link);
-@@ -773,6 +883,14 @@
+@@ -773,6 +882,14 @@
  	struct weston_transaction *tr = cu->transaction;
  	struct weston_transaction_queue *tq = tr->queue;
  
@@ -540,7 +556,7 @@ Last-Update: 2026-12-14
  	weston_content_update_fini(cu);
  
  	/* If we were the last update in the transaction, remove it */
-@@ -788,6 +906,59 @@
+@@ -788,6 +905,59 @@
  	}
  }
  
@@ -600,7 +616,7 @@ Last-Update: 2026-12-14
  static void
  weston_transaction_add_content_update(struct weston_transaction *tr,
  				      struct weston_surface *surface,
-@@ -813,9 +984,36 @@
+@@ -813,9 +983,36 @@
  	cu->state.flow.id = state->flow.id;
  	weston_surface_state_merge_from(&cu->state, state, surface);
  
@@ -637,7 +653,7 @@ Last-Update: 2026-12-14
  static void
  weston_surface_create_transaction(struct weston_compositor *comp,
  				  struct weston_surface *surface,
-@@ -836,6 +1034,15 @@
+@@ -836,6 +1033,15 @@
  
  	/* Figure out if we need to be blocked behind an existing transaction */
  	parent = weston_surface_find_parent_transaction_queue(comp, surface);
@@ -653,7 +669,7 @@ Last-Update: 2026-12-14
  	if (!parent) {
  		/* We weren't blocked by any existing transactions, so set up
  		 * a new list so content updates for this surface can block
-@@ -848,11 +1055,68 @@
+@@ -848,11 +1054,67 @@
  	}
  	tr->queue = parent;
  	wl_list_insert(parent->transaction_list.prev, &tr->link);
@@ -673,7 +689,6 @@ Last-Update: 2026-12-14
  }
  
 +#ifdef HAVE_PIE_IOSURFACE
-+
 +#define WESTON_SURFACE_MAX_QUEUED_COMMITS	128
 +
 +static bool
@@ -722,12 +737,11 @@ Last-Update: 2026-12-14
  static bool
  weston_surface_state_ready(struct weston_surface *surface,
  			   struct weston_surface_state *state)
-@@ -863,6 +1127,13 @@
+@@ -863,6 +1125,12 @@
  	if (!weston_commit_timing_surface_state_ready(surface, state))
  		return false;
  
 +#ifdef HAVE_PIE_IOSURFACE
-+
 +	if (!pie_iosurface_state_ready(surface, state) ||
 +	    !weston_surface_synced_children_ready(surface))
 +		return false;
@@ -736,7 +750,7 @@ Last-Update: 2026-12-14
  	return true;
  }
  
-@@ -876,9 +1147,28 @@
+@@ -876,9 +1144,28 @@
  	struct weston_transaction_queue *tq;
  
  	if (sub) {
@@ -765,7 +779,7 @@ Last-Update: 2026-12-14
  		if (sub->effectively_synchronized)
  			return;
  
-@@ -895,6 +1185,10 @@
+@@ -895,6 +1182,10 @@
  	 */
  	tq = weston_surface_find_parent_transaction_queue(comp, surface);
  	if (tq || !weston_surface_state_ready(surface, state)) {
@@ -776,14 +790,13 @@ Last-Update: 2026-12-14
  		weston_surface_create_transaction(comp, surface, state);
  		return;
  	}
-@@ -974,8 +1268,24 @@
+@@ -974,8 +1265,23 @@
  	weston_subsurface_update_effectively_synchronized(sub);
  
  	/* If sub became effectively desynchronized, flush */
 -	if (old_e_sync && !sub->effectively_synchronized)
 +	if (old_e_sync && !sub->effectively_synchronized) {
 +#ifdef HAVE_PIE_IOSURFACE
-+
 +		struct weston_compositor *comp = sub->surface->compositor;
 +
 +		if (!sub->cached_commit)
@@ -802,7 +815,7 @@ Last-Update: 2026-12-14
  }
  
  static void
-@@ -987,7 +1297,14 @@
+@@ -987,7 +1293,14 @@
  	wl_list_remove(&transaction->link);
  
  	wl_list_for_each_safe(cu, tmp, &transaction->content_update_list, link) {
@@ -817,7 +830,7 @@ Last-Update: 2026-12-14
  		weston_content_update_fini(cu);
  	}
  
-@@ -999,15 +1316,34 @@
+@@ -999,15 +1312,34 @@
  {
  	WESTON_TRACE_ANNOTATE_FUNC(("transaction flow", &transaction->flow));
  	struct weston_content_update *cu;

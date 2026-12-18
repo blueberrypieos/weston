@@ -1,8 +1,10 @@
 Description: Build the PIE backend and configure output retries and repaint timing
  Register the backend and report presentation feedback.
+ Hold callbacks and feedback while a display waits for scanout.
+ Retry a failed headless repaint on the frame timer.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-14
+Last-Update: 2026-12-17
 ---
 --- a/frontend/config-helpers.c
 +++ b/frontend/config-helpers.c
@@ -164,7 +166,7 @@ Last-Update: 2026-12-14
  	struct timespec last_repaint_start;
  
  	unsigned int activate_serial;
-@@ -2605,6 +2613,7 @@
+@@ -2606,6 +2614,7 @@
  	WESTON_BACKEND_VNC,
  	WESTON_BACKEND_WAYLAND,
  	WESTON_BACKEND_X11,
@@ -174,15 +176,16 @@ Last-Update: 2026-12-14
  enum weston_renderer_type {
 --- a/libweston/backend-headless/headless.c
 +++ b/libweston/backend-headless/headless.c
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,8 @@
   * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   * SOFTWARE.
   */
 +/* Modified 2026-12-14: Select Cairo decorations and native buffer imports. */
++/* Modified 2026-12-17: Retry failed renderer reads on the frame timer. */
  
  #include "config.h"
  
-@@ -43,10 +44,14 @@
+@@ -43,10 +45,14 @@
  #include "pixman-renderer.h"
  #include "renderer-gl/gl-renderer.h"
  #include "renderer-vulkan/vulkan-renderer.h"
@@ -197,8 +200,11 @@ Last-Update: 2026-12-14
  #include "shared/xalloc.h"
  #include "shared/timespec-util.h"
  #include "linux-dmabuf.h"
-@@ -88,7 +93,9 @@
+@@ -86,9 +92,12 @@
+ 	struct weston_mode mode;
+ 	struct wl_event_source *finish_frame_timer;
  	weston_renderbuffer_t renderbuffer;
++	bool retry_repaint;
  
  	struct frame *frame;
 +#ifdef HAVE_CAIRO
@@ -207,7 +213,19 @@ Last-Update: 2026-12-14
  };
  
  static const uint32_t headless_formats[] = {
-@@ -148,6 +155,7 @@
+@@ -140,7 +149,10 @@
+ {
+ 	struct headless_output *output = data;
+ 
+-	weston_output_finish_frame_from_timer(&output->base);
++	if (output->retry_repaint)
++		weston_output_schedule_repaint_restart(&output->base);
++	else
++		weston_output_finish_frame_from_timer(&output->base);
+ 
+ 	return 1;
+ }
+@@ -148,6 +160,7 @@
  static void
  headless_output_update_renderer_border(struct headless_output *output)
  {
@@ -215,7 +233,7 @@ Last-Update: 2026-12-14
  	if (!output->frame)
  		return;
  	if (!(frame_status(output->frame) & FRAME_STATUS_REPAINT))
-@@ -155,6 +163,7 @@
+@@ -155,6 +168,7 @@
  
  	weston_renderer_borders_update(&output->borders, output->frame,
  				       &output->base);
@@ -223,7 +241,15 @@ Last-Update: 2026-12-14
  }
  
  static int
-@@ -190,16 +199,20 @@
+@@ -179,6 +193,7 @@
+ 
+ 	pixman_region32_fini(&damage);
+ 
++	output->retry_repaint = !output_base->will_repaint;
+ 	weston_output_arm_frame_timer(output_base, output->finish_frame_timer);
+ 
+ 	return 0;
+@@ -190,16 +205,20 @@
  	struct weston_compositor *compositor = output->base.compositor;
  	const struct weston_renderer *renderer = compositor->renderer;
  
@@ -244,7 +270,7 @@ Last-Update: 2026-12-14
  }
  
  static void
-@@ -208,16 +221,20 @@
+@@ -208,16 +227,20 @@
  	struct weston_compositor *compositor = output->base.compositor;
  	const struct weston_renderer *renderer = compositor->renderer;
  
@@ -265,7 +291,7 @@ Last-Update: 2026-12-14
  }
  
  static void
-@@ -286,6 +303,7 @@
+@@ -286,6 +309,7 @@
  	const struct weston_mode *mode = output->base.current_mode;
  	struct gl_renderer_fbo_options options = { 0 };
  
@@ -273,7 +299,7 @@ Last-Update: 2026-12-14
  	if (b->decorate) {
  		/*
  		 * Start with a dummy exterior size and then resize, because
-@@ -303,7 +321,9 @@
+@@ -303,7 +327,9 @@
  		options.fb_size.height = frame_height(output->frame);
  		frame_interior(output->frame, &options.area.x, &options.area.y,
  			       &options.area.width, &options.area.height);
@@ -284,7 +310,7 @@ Last-Update: 2026-12-14
  		options.area.x = 0;
  		options.area.y = 0;
  		options.area.width = mode->width;
-@@ -314,10 +334,12 @@
+@@ -314,10 +340,12 @@
  
  	if (renderer->gl->output_fbo_create(&output->base, &options) < 0) {
  		weston_log("failed to create gl renderer output state\n");
@@ -297,7 +323,7 @@ Last-Update: 2026-12-14
  		return -1;
  	}
  
-@@ -343,6 +365,7 @@
+@@ -343,6 +371,7 @@
  	const struct weston_mode *mode = output->base.current_mode;
  	struct vulkan_renderer_surfaceless_options options = { 0 };
  
@@ -305,7 +331,7 @@ Last-Update: 2026-12-14
  	if (b->decorate) {
  		/*
  		 * Start with a dummy exterior size and then resize, because
-@@ -360,7 +383,9 @@
+@@ -360,7 +389,9 @@
  		options.fb_size.height = frame_height(output->frame);
  		frame_interior(output->frame, &options.area.x, &options.area.y,
  			       &options.area.width, &options.area.height);
@@ -316,7 +342,7 @@ Last-Update: 2026-12-14
  		options.area.x = 0;
  		options.area.y = 0;
  		options.area.width = mode->width;
-@@ -371,10 +396,12 @@
+@@ -371,10 +402,12 @@
  
  	if (renderer->vulkan->output_surfaceless_create(&output->base, &options) < 0) {
  		weston_log("failed to create vulkan renderer output state\n");
@@ -329,7 +355,7 @@ Last-Update: 2026-12-14
  		return -1;
  	}
  
-@@ -635,8 +662,10 @@
+@@ -635,8 +668,10 @@
  			headless_head_destroy(base);
  	}
  
@@ -340,7 +366,7 @@ Last-Update: 2026-12-14
  
  	if (b->use_fake_seat)
  		headless_input_destroy(b);
-@@ -683,6 +712,7 @@
+@@ -683,6 +718,7 @@
  
  	b->decorate = config->decorate;
  	b->output_fb_alpha_encoding = config->output_fb_alpha_encoding;
@@ -348,7 +374,7 @@ Last-Update: 2026-12-14
  	if (b->decorate) {
  		b->theme = theme_create();
  		if (!b->theme) {
-@@ -691,6 +721,13 @@
+@@ -691,6 +727,13 @@
  		}
  	}
  
@@ -362,7 +388,7 @@ Last-Update: 2026-12-14
  	b->formats_count = ARRAY_LENGTH(headless_formats);
  	b->formats = pixel_format_get_array(headless_formats, b->formats_count);
  
-@@ -756,10 +793,12 @@
+@@ -756,10 +799,12 @@
  		if (ret < 0)
  			goto err_input;
  
@@ -375,7 +401,7 @@ Last-Update: 2026-12-14
  	}
  
  	ret = weston_plugin_api_register(compositor,
-@@ -774,8 +813,10 @@
+@@ -774,8 +819,10 @@
  	return b;
  
  err_input:
@@ -388,7 +414,15 @@ Last-Update: 2026-12-14
  		headless_input_destroy(b);
 --- a/libweston/compositor.c
 +++ b/libweston/compositor.c
-@@ -109,6 +109,8 @@
+@@ -26,6 +26,7 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-14: Manage IOSurface lifetimes, subsurface links, repaint timers and output feedback. */
++/* Modified 2026-12-17: Keep callbacks and feedback pending on a held repaint. */
+ 
+ #include "config.h"
+ 
+@@ -109,6 +110,8 @@
  
  #define DEFAULT_REPAINT_WINDOW 7 /* milliseconds */
  
@@ -397,7 +431,7 @@ Last-Update: 2026-12-14
  static void
  weston_output_transform_scale_init(struct weston_output *output,
  				   uint32_t transform, uint32_t scale);
-@@ -987,7 +989,7 @@
+@@ -987,7 +990,7 @@
  	wl_resource_destroy(feedback->resource);
  }
  
@@ -406,7 +440,16 @@ Last-Update: 2026-12-14
  weston_presentation_feedback_discard_list(struct wl_list *list)
  {
  	struct weston_presentation_feedback *feedback, *tmp;
-@@ -4151,7 +4153,9 @@
+@@ -4044,6 +4047,8 @@
+ 	output->repaint_needed = false;
+ 	if (r == 0) {
+ 		output->repaint_status = REPAINT_AWAITING_COMPLETION;
++		if (!output->will_repaint)
++			return 0;
+ 		output->repainted = true;
+ 	}
+ 
+@@ -4151,7 +4156,9 @@
  	int refresh_msec = refresh_nsec / 1000000;
  	int repaint_msec;
  
@@ -417,7 +460,7 @@ Last-Update: 2026-12-14
  
  	/* repaint_msec is, roughly speaking, the amount of time the compositor
  	 * reserves before presentation to complete a repaint.
-@@ -4253,7 +4257,7 @@
+@@ -4253,7 +4260,7 @@
   * Walk the output list and set the compositor repaint timer to fire at the
   * next best time to repaint.
   */
@@ -426,7 +469,7 @@ Last-Update: 2026-12-14
  weston_repaint_timer_arm(struct weston_compositor *compositor)
  {
  	struct weston_output *output;
-@@ -4570,6 +4574,13 @@
+@@ -4570,6 +4577,13 @@
  	 */
  	if (output->backend->deferred &&
  	    !(presented_flags & WP_PRESENTATION_FEEDBACK_INVALID)) {
@@ -440,7 +483,7 @@ Last-Update: 2026-12-14
  		output->repaint_status = REPAINT_DEFERRED;
  		return;
  	}
-@@ -4603,7 +4614,7 @@
+@@ -4603,7 +4617,7 @@
  	refresh_nsec = millihz_to_nsec(output->current_mode->refresh);
  	if (!(presented_flags & WP_PRESENTATION_FEEDBACK_INVALID)) {
  		weston_presentation_feedback_present_list(&output->feedback_list,
@@ -449,7 +492,7 @@ Last-Update: 2026-12-14
  							  output->msc,
  							  presented_flags);
  	}
-@@ -6237,6 +6248,44 @@
+@@ -6237,6 +6251,44 @@
  				       compositor, NULL);
  }
  
@@ -494,7 +537,7 @@ Last-Update: 2026-12-14
  /** Set a DPMS mode on all of the compositor's outputs
   *
   * \param compositor The compositor instance
-@@ -6277,6 +6326,8 @@
+@@ -6277,6 +6329,8 @@
  	 * signal because that may try to schedule a repaint which
  	 * will not work if the compositor is still sleeping */
  	compositor->state = WESTON_COMPOSITOR_ACTIVE;
@@ -503,7 +546,7 @@ Last-Update: 2026-12-14
  
  	switch (old_state) {
  	case WESTON_COMPOSITOR_SLEEPING:
-@@ -6311,6 +6362,7 @@
+@@ -6311,6 +6365,7 @@
  	case WESTON_COMPOSITOR_SLEEPING:
  	default:
  		compositor->state = WESTON_COMPOSITOR_OFFSCREEN;
@@ -511,7 +554,7 @@ Last-Update: 2026-12-14
  		wl_event_source_timer_update(compositor->idle_source, 0);
  	}
  }
-@@ -6335,6 +6387,7 @@
+@@ -6335,6 +6390,7 @@
  
  	wl_event_source_timer_update(compositor->idle_source, 0);
  	compositor->state = WESTON_COMPOSITOR_SLEEPING;
@@ -519,7 +562,7 @@ Last-Update: 2026-12-14
  	weston_compositor_dpms(compositor, WESTON_DPMS_OFF);
  	wl_signal_emit(&compositor->sleep_signal, compositor);
  }
-@@ -6360,6 +6413,7 @@
+@@ -6360,6 +6416,7 @@
  		return 1;
  
  	compositor->state = WESTON_COMPOSITOR_IDLE;
@@ -527,7 +570,7 @@ Last-Update: 2026-12-14
  	wl_signal_emit(&compositor->idle_signal, compositor);
  
  	return 1;
-@@ -9157,7 +9211,11 @@
+@@ -9157,7 +9214,11 @@
  	struct weston_view *view;
  	enum dpms_enum dpms;
  
@@ -539,7 +582,7 @@ Last-Update: 2026-12-14
  
  	if (output->compositor->state == WESTON_COMPOSITOR_SLEEPING ||
  	    output->compositor->state == WESTON_COMPOSITOR_OFFSCREEN)
-@@ -10535,6 +10593,7 @@
+@@ -10535,6 +10596,7 @@
  
  	ec->output_id_pool = 0;
  	ec->repaint_msec = DEFAULT_REPAINT_WINDOW;
@@ -547,7 +590,7 @@ Last-Update: 2026-12-14
  
  	ec->activate_serial = 1;
  
-@@ -11119,7 +11178,10 @@
+@@ -11119,7 +11181,10 @@
  weston_compositor_destroy(struct weston_compositor *compositor)
  {
  	/* prevent further rendering while shutting down */
@@ -559,7 +602,7 @@ Last-Update: 2026-12-14
  
  	wl_signal_emit_mutable(&compositor->destroy_signal, compositor);
  
-@@ -11198,6 +11260,7 @@
+@@ -11198,6 +11263,7 @@
  }
  
  static const char * const backend_map[] = {
@@ -567,7 +610,7 @@ Last-Update: 2026-12-14
  	[WESTON_BACKEND_DRM] =		"drm-backend.so",
  	[WESTON_BACKEND_HEADLESS] =	"headless-backend.so",
  	[WESTON_BACKEND_PIPEWIRE] =	"pipewire-backend.so",
-@@ -11564,6 +11627,7 @@
+@@ -11564,6 +11630,7 @@
  {
  	if (!output->ready) {
  		output->ready = true;

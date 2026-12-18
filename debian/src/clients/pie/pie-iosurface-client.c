@@ -12,6 +12,7 @@
 #include <IOSurface/IOSurfaceTimeline.h>
 
 #include "pie-iosurface-client.h"
+#include "pie-iosurface-layout.h"
 
 #define DRM_FORMAT_MOD_LINEAR	0ull
 
@@ -292,27 +293,27 @@ pie_iosurface_register_port(struct pie_iosurface *wi, uint32_t kind,
 		      MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT,
 		      sizeof buf.msg, sizeof buf.rcv, reply_port,
 		      PIE_IOSURFACE_TIMEOUT_MS, MACH_PORT_NULL);
+	mig_dealloc_reply_port(reply_port);
 	if (kr != KERN_SUCCESS) {
 		mach_msg_return_t base = kr & ~MACH_MSG_MASK;
 
 		fprintf(stderr, "pie-iosurface: registration failed: %s\n",
 			mach_error_string(kr));
-		if (base >= MACH_SEND_IN_PROGRESS && base < MACH_RCV_IN_PROGRESS) {
-
-			mig_dealloc_reply_port(reply_port);
-			if (MACH_MSGH_BITS_LOCAL(buf.msg.header.msgh_bits) ==
-			    MACH_MSG_TYPE_PORT_SEND_ONCE &&
-			    MACH_PORT_VALID(buf.msg.header.msgh_local_port))
+		if (base == MACH_RCV_BODY_ERROR) {
+			mach_msg_destroy(&buf.rcv.reply.header);
+		} else if (base >= MACH_SEND_IN_PROGRESS && base < MACH_RCV_IN_PROGRESS &&
+			   MACH_MSGH_BITS_LOCAL(buf.msg.header.msgh_bits) ==
+			   MACH_MSG_TYPE_PORT_SEND_ONCE) {
+			if (MACH_PORT_VALID(buf.msg.header.msgh_local_port))
 				mach_port_deallocate(mach_task_self(),
 						     buf.msg.header.msgh_local_port);
+			buf.msg.header.msgh_local_port = MACH_PORT_NULL;
 			mach_msg_destroy(&buf.msg.header);
-		} else {
-
-			mig_dealloc_reply_port(reply_port);
 		}
 		return EIO;
 	}
 	if ((buf.rcv.reply.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+	    buf.rcv.reply.header.msgh_remote_port != MACH_PORT_NULL ||
 	    buf.rcv.reply.header.msgh_size != sizeof buf.rcv.reply ||
 	    buf.rcv.reply.header.msgh_id != PIE_IOSURFACE_MSG_ID + 100) {
 		mach_msg_destroy(&buf.rcv.reply.header);
@@ -321,18 +322,36 @@ pie_iosurface_register_port(struct pie_iosurface *wi, uint32_t kind,
 	return buf.rcv.reply.status;
 }
 
+static uint32_t
+buffer_format(struct pie_iosurface *wi, IOSurfaceRef surface)
+{
+	uint32_t format = IOSurfacePIEGetDRMFormat(surface);
+	OSType pf = IOSurfaceGetPixelFormat(surface);
+
+	if (format || IOSurfacePIEFormatForPixelFormat(pf))
+		return format;
+	for (size_t i = 0; i < wi->pair_count; i++)
+		if (wi->pairs[i].format == pf)
+			return pf;
+	return __builtin_bswap32(pf);
+}
+
 struct wl_buffer *
 pie_iosurface_create_buffer(struct pie_iosurface *wi, IOSurfaceRef surface)
 {
+	const IOSurfacePIEFormat *info;
 	uint64_t modifier = IOSurfacePIEGetDRMModifier(surface);
-	uint32_t format = IOSurfacePIEGetDRMFormat(surface);
+	uint32_t format;
 
-	if (modifier != DRM_FORMAT_MOD_LINEAR &&
-	    (format == 0 || !pie_iosurface_supports_modifier(wi, format, modifier))) {
-		fprintf(stderr, "pie-iosurface: IOSurface %u: its format "
-			"0x%08x in layout 0x%016llx is not one the compositor "
-			"advertised\n", IOSurfaceGetID(surface), format,
-			(unsigned long long) modifier);
+	if (!pie_iosurface_ready(wi))
+		return NULL;
+	format = buffer_format(wi, surface);
+	info = IOSurfacePIEFormatForDRMFormat(format);
+	if (!format || !pie_iosurface_supports_modifier(wi, format, modifier) ||
+	    !info || !pie_iosurface_layout_valid(surface, info->planes[0].bytesPerElement)) {
+		fprintf(stderr, "pie-iosurface: unsupported IOSurface %u format "
+			"0x%08x or layout 0x%016llx\n", IOSurfaceGetID(surface),
+			format, (unsigned long long) modifier);
 		return NULL;
 	}
 	return pie_iosurface_create_buffer_unchecked(wi, surface);

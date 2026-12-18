@@ -49,25 +49,11 @@ struct pie_iosurface_buffer {
 
 	bool scanout;
 	struct pie_iosurface_client *owner;
-
-	uint64_t gpu_serial;
-
-	void *renderer_data;
-	void (*renderer_destroy)(struct pie_iosurface_buffer *buffer);
 };
 
 struct pie_iosurface_format_modifier {
 	uint32_t format;
 	uint64_t modifier;
-};
-
-struct pie_iosurface_renderer {
-
-	uint64_t (*gpu_submitted)(void *data);
-
-	bool (*import_buffer)(void *data, struct pie_iosurface_buffer *buffer,
-			      char *why, size_t why_size);
-	void *data;
 };
 
 struct pie_timeline;
@@ -76,9 +62,6 @@ struct pie_iosurface_hold;
 
 struct pie_iosurface_hold *
 pie_iosurface_hold_shown(struct weston_surface *surface);
-
-struct pie_iosurface_hold *
-pie_iosurface_hold_copy(struct pie_iosurface_hold *hold);
 
 void
 weston_subsurface_cancel_updates(struct weston_subsurface *sub);
@@ -89,7 +72,6 @@ pie_iosurface_hold_drop(struct pie_iosurface_hold *hold);
 #define PIE_IOSURFACE_RATE_REPAINTS 60
 
 struct pie_iosurface_feedback {
-
 	struct wl_list resources;
 	struct pie_iosurface_format_modifier *scanout_pairs;
 	unsigned int scanout_count;
@@ -130,24 +112,7 @@ pie_iosurface_pair_advertised(uint32_t format, uint64_t modifier);
 int
 pie_iosurface_setup(struct weston_compositor *ec,
 		      const struct pie_iosurface_format_modifier *pairs,
-		      unsigned int count,
-		      const struct pie_iosurface_renderer *renderer);
-
-void
-pie_iosurface_gpu_completed(uint64_t serial);
-
-void
-pie_iosurface_renderer_destroyed(void);
-
-bool
-pie_iosurface_log_enabled(void);
-
-void
-pie_iosurface_log(const char *fmt, ...)
-	__attribute__((format(printf, 1, 2)));
-
-unsigned int
-pie_iosurface_log_subscriptions(void);
+		      unsigned int count);
 
 void
 pie_iosurface_shutdown(struct weston_compositor *compositor);

@@ -137,6 +137,44 @@ With one fullscreen client, the pie log scope records a direct transition.
 A smaller buffer requires a primary plane with scaling support.
 The destination preserves the aspect ratio and is centred on the output.
 
+IOSurface limits
+
+Use an advertised DRM format and modifier pair. Weston first asks
+IOSurfacePIEGetDRMFormat for the format. For an unknown pixel format
+with a zero result, it tries the pixel format as a DRM fourcc, then
+its byte-swapped value. The first advertised format wins. The checked
+client helper checks the pair and layout before registration.
+
+Width and height must each be 1 through 8192 pixels. Each element is
+one pixel wide and high. Its byte size must match the format. The plane
+count must be zero or one. With zero planes the image must start at the
+base of the mapping. Plane 0, when present, must match the image width,
+height, element dimensions, bytes per element and pitch. Its base address
+must equal the non-null base address of the surface.
+
+The packed row size is width times bytes per element. The maximum pitch
+is the packed row size rounded up to a multiple of 256 bytes. Pitch must
+be between those sizes inclusive, fit in INT32_MAX and be divisible by
+both four and the element size. The minimum allocation is the packed row
+size plus pitch times the number of rows after the first. The maximum
+is height times the maximum pitch, rounded up to a multiple of 65536
+bytes and capped at 256 MiB. Invalid pairs and layouts raise
+unsupported_format.
+
+Each wl_surface can queue 128 commits awaiting application. A synchronized
+child counts when its cached commit enters a transaction. Each Wayland
+client can have 512 committed IOSurface attachments outstanding across all
+surfaces. Each commit attaching an IOSurface counts once, including reuse
+of a buffer. An implicit attachment counts until application, replacement
+or destruction of the queued state. An explicit attachment counts until
+Weston signals its ordered release, including time spent on display holds.
+Destroying a sync object signals its pending release after earlier releases
+and display holds at or below that point on the timeline. This pending
+point uses zero buffer slots. Exceeding either queue limit raises
+WL_DISPLAY_ERROR_IMPLEMENTATION.
+
+Scanout and composition
+
 Set pie-scanout=never in the core section to compare pixman composition.
 Set pie-scanout=always to offer allocation feedback and skip pool and rate checks.
 Both auto and always keep the hardware format and geometry checks.

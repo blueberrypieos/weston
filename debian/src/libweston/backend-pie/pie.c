@@ -267,8 +267,11 @@ pie_rpc_send(struct pie_backend *b, struct gpud_display_request *req,
 		memset(&message, 0, sizeof(message));
 		kr = mach_msg(&message.reply.base.header, CLIENT_DEATH_RECEIVE, 0, sizeof(message),
 			set, (mach_msg_timeout_t)((deadline - now + 999999) / 1000000), MACH_PORT_NULL);
-		if (kr) goto out;
 		mach_msg_header_t *h = &message.reply.base.header;
+		if (kr) {
+			if ((kr & ~MACH_MSG_MASK) == MACH_RCV_BODY_ERROR) mach_msg_destroy(h);
+			goto out;
+		}
 		if (h->msgh_local_port == b->events) {
 			int death = client_death_notice(h, sizeof(message), b->session_port);
 			if (death == 1 && req->opcode != GPUD_DISPLAY_RELEASE) b->dead = true;
@@ -827,7 +830,10 @@ pie_events(int fd, uint32_t mask, void *data)
 		struct { struct gpud_display_event event; mach_msg_max_trailer_t trailer; } message = {0};
 		mach_msg_header_t *h = &message.event.header;
 		kern_return_t kr = mach_msg(h, CLIENT_DEATH_RECEIVE, 0, sizeof(message), b->events, 0, MACH_PORT_NULL);
-		if (kr) break;
+		if (kr) {
+			if ((kr & ~MACH_MSG_MASK) == MACH_RCV_BODY_ERROR) mach_msg_destroy(h);
+			break;
+		}
 		int death = client_death_notice(h, sizeof(message), b->session_port);
 		if (death == 1) b->dead = true;
 		if (!death && h->msgh_size == sizeof(message.event) && h->msgh_id == GPUD_DISPLAY_EVENT_ID &&
@@ -1165,11 +1171,17 @@ static struct pie_frame *
 pie_composed_frame(struct pie_output *o)
 {
 	pie_collect(o->backend);
-	int slot = -1;
-	for (unsigned i = 0; i < ARRAY_LENGTH(o->slots); i++)
-		if (o->slots[i].import && !o->slots[i].import->users) { slot = i; break; }
-	if (slot < 0 && o->modeset)
+	int slot = -EBUSY;
+	for (unsigned i = 0; i < ARRAY_LENGTH(o->slots); i++) {
+		if (!o->slots[i].import) {
+			slot = -EINVAL;
+			continue;
+		}
+		if (!o->slots[i].import->users) { slot = i; break; }
+	}
+	if (slot == -EBUSY && o->modeset)
 		slot = pie_replace_retired_slot(o);
+	if (slot == -EBUSY) o->path = PIE_FRAME_WAIT;
 	if (slot < 0) return NULL;
 	struct pie_frame *f = pie_frame_create(o, slot);
 	struct gpud_display_atomic_plane s = {
@@ -1301,15 +1313,11 @@ pie_repaint(struct weston_output *base)
 	struct pie_frame *f = o->frames.proposed;
 	pixman_region32_t damage;
 	o->frames.proposed = NULL;
-	if (o->path == PIE_FRAME_WAIT) {
-		pie_frame_destroy(f);
-		o->retry_repaint = true;
-		weston_log_scope_printf(b->log, "pie: %s: waiting for scanout readiness\n", base->name);
-		return -1;
-	}
+	if (o->path == PIE_FRAME_WAIT) goto held;
 	if (!b->owned || b->base.deferred || o->frames.pending) goto failed;
 	if (!f) f = pie_composed_frame(o);
 	if (!f) {
+		if (o->path == PIE_FRAME_WAIT) goto held;
 		pie_start_busy_wait(o);
 		goto failed;
 	}
@@ -1330,10 +1338,22 @@ pie_repaint(struct weston_output *base)
 		}
 	}
 	pixman_region32_fini(&damage);
+	if (!base->will_repaint) {
+		o->full_damage = true;
+		goto held;
+	}
 	if (!pie_frame_submit(&o->frames, f)) goto failed;
 	base->repaint_msec_hint = f->direct ? b->compositor->repaint_msec_planes : 0;
 	o->full_damage = false;
 	o->retry_repaint = o->reprobe_compose;
+	return 0;
+held:
+	pie_frame_destroy(f);
+	base->will_repaint = false;
+	o->retry_repaint = true;
+	if (!o->busy.waiting) pie_start_busy_wait(o);
+	o->busy.held = true;
+	weston_log_scope_printf(b->log, "pie: %s: waiting to repaint\n", base->name);
 	return 0;
 failed:
 	pie_frame_destroy(f);
@@ -1550,14 +1570,14 @@ pie_replace_retired_slot(struct pie_output *output)
 			continue;
 		if (pie_slot_create(output, &replacement)) {
 			pie_slot_destroy(output, &replacement);
-			return -1;
+			return -ENOMEM;
 		}
 		pie_slot_destroy(output, slot);
 		*slot = replacement;
 		output->full_damage = true;
 		return i;
 	}
-	return -1;
+	return -EBUSY;
 }
 
 static void
