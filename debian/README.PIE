@@ -190,7 +190,53 @@ Other scenes are composed. The pie log scope records copied direct or
 copied composited.
 PRESENTED reports refresh zero. Fast copies are capped at the output mode rate,
 or 60 Hz if the rate is unknown. Slow copies run at their own pace.
-On a copy plane that the CPU reads, the composite buffers are cached.
+On a copy plane that the CPU reads, the pixman renderer's composite
+buffers are cached.
+
+Vulkan renderer
+
+The default renderer is pixman. Set renderer=vulkan in the core section
+of weston.ini, or start pie-weston --renderer=vulkan, to compose with the
+GPU. Weston uses Vulkan when a device offers VK_PIE_iosurface, timeline
+semaphores and DRM format modifiers, and the display scans out. A display
+that copies frames uses pixman. Otherwise Weston logs the reason and
+starts pixman. The log names the renderer in use.
+Vulkan draws into the output IOSurfaces, which use the default cache mode.
+Each repaint signals the render timeline. Weston passes that point to the
+display service once the GPU queue has taken the repaint, and reuses an
+output IOSurface after the GPU completes it.
+Client IOSurfaces must be LINEAR ARGB8888, XRGB8888, ABGR8888 or
+XBGR8888, no larger than the size the log reports. PanVK samples them
+directly. V3DV copies each new commit into an optimal-tiling image before
+it draws. When the GPU can import an IOSurface neither way, Weston copies
+the commit from the CPU, and retries a failed copy every second. Weston
+releases a client buffer after the GPU completes the frames that read it,
+also when the surface detaches it and when Weston exits. When the GPU does
+not complete within 2 s at exit, Weston exits at once with status 1.
+Weston limits the GPU memory objects that client buffers hold and evicts
+idle imports when they run short. IOSurface copies may hold a quarter of
+the GPU memory heap. Weston evicts idle copies largest first. A surface
+whose buffer does not fit waits, and is drawn once another texture or copy
+is freed, or tried again after a second. One repaint references at most
+256 GPU buffers, the limit of a GPU job: up to 182 textures inside its
+damage, 8 vertex buffers and 2 descriptor pools, with the rest kept for
+the render target, pipelines and command lists. It draws up to 65536
+triangle fans. A surface that does not fit is drawn in a later repaint,
+which covers its area again. A scene that no single repaint can draw is
+logged, and the rest of it waits for the next change. Weston refuses SHM
+buffers whose stride is shorter than a row or whose size is over the
+device limit, and does not draw a surface region that needs more than
+65536 triangle fans.
+A device loss, a GPU that stops, or repaints that cannot be recorded end
+Weston with status 75 and a line that starts "Vulkan renderer failed".
+Weston appends these, crashes while Vulkan runs, a GPU that does not
+complete at exit, and starts where Weston tried the Vulkan renderer and it
+did not start, to $HOME/.local/state/pie-weston/vulkan-failures-BOOT,
+where BOOT is kern.bootsessionuuid. pie-weston uses that directory only
+when the login user owns it and each directory above it up to $HOME, and
+no other user can write to them. After two failures within a minute,
+pie-weston starts Weston with --renderer=pixman until the next boot, and
+says why on its standard error.
 
 Session upgrades
 

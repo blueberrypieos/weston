@@ -1,0 +1,34 @@
+Description: Drop view animation callbacks at compositor shutdown
+ The shell frees its surfaces before the outputs go away. A fade still
+ running then calls back into freed shell state when the output finishes
+ its animations, and Weston crashes on exit. At shutdown, remove the
+ animations without calling their done callbacks.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/libweston/animation.c
++++ b/libweston/animation.c
+@@ -23,6 +23,7 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-14: Finish view animations when an output goes away. */
++/* Modified 2026-12-18: Drop the done callbacks of view animations left at compositor shutdown. */
+ 
+ #include "config.h"
+ 
+@@ -250,8 +251,12 @@
+ 	while (!wl_list_empty(&output->animation_list)) {
+ 		base = wl_container_of(output->animation_list.next, base, link);
+ 		if (base->frame == weston_view_animation_frame) {
+-			weston_view_animation_destroy(container_of(base,
+-						struct weston_view_animation, animation));
++			struct weston_view_animation *animation =
++				container_of(base, struct weston_view_animation, animation);
++
++			if (output->compositor->shutting_down)
++				animation->done = NULL;
++			weston_view_animation_destroy(animation);
+ 			continue;
+ 		}
+ 

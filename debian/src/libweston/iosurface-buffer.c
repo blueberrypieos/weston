@@ -47,6 +47,7 @@
 #include <IOSurface/IOSurfaceTimeline.h>
 
 #include <libweston/libweston.h>
+#include <libweston/backend-pie.h>
 #include <libweston/weston-log.h>
 #include "libweston-internal.h"
 #include "pixel-formats.h"
@@ -96,6 +97,8 @@ struct pie_iosurface_reply_msg {
 #define POLL_MIN_MS			5
 #define POLL_MAX_MS			100
 #define SWEEP_MS			100
+
+#define GPU_NOTIFY_COOKIE		UINT64_MAX
 
 #define LOG_INTERVAL_NS			(10 * 1000000000ull)
 
@@ -184,14 +187,37 @@ struct pie_iosurface {
 	struct wl_list holds;
 	IOSurfaceTimelineID *blocked;
 	unsigned int blocked_size;
+
+	struct pie_iosurface_renderer renderer;
+	IOSurfaceTimelineRef gpu_timeline;
+	uint64_t gpu_completed;
+	uint64_t gpu_armed;
+	struct wl_list gpu_holds;
 };
+
+#define SHUTDOWN_GPU_WAIT_NS 2000000000ULL
+
+static void (*gpu_exit_handler)(const char *reason);
+
+WL_EXPORT void
+weston_pie_set_gpu_exit_handler(void (*handler)(const char *reason))
+{
+	gpu_exit_handler = handler;
+}
 
 struct deferred_release {
 	struct wl_list link;
 	struct pie_timeline *timeline;
 	uint64_t point;
+	uint64_t serial;
 	bool committed;
 	bool retired;
+};
+
+struct pie_iosurface_gpu_hold {
+	struct wl_list link;
+	struct weston_buffer_reference buffer;
+	uint64_t serial;
 };
 
 struct pie_iosurface_hold {
@@ -443,6 +469,26 @@ evict_for(struct pie_iosurface *ios, struct pie_iosurface_peer *asking)
 	return false;
 }
 
+static struct registration *
+registration_new(struct pie_iosurface *ios, struct pie_iosurface_peer *peer,
+		 int32_t *status)
+{
+	struct registration *reg = calloc(1, sizeof *reg);
+
+	if (!reg) {
+		*status = ENOMEM;
+		return NULL;
+	}
+	if (peer->registrations >= MAX_REGISTRATIONS_PER_CLIENT ||
+	    (ios->registration_count >= MAX_REGISTRATIONS &&
+	     !evict_for(ios, peer))) {
+		free(reg);
+		*status = ENOSPC;
+		return NULL;
+	}
+	return reg;
+}
+
 static void
 handle_registration(struct pie_iosurface *ios,
 		    struct pie_iosurface_reg_msg *msg,
@@ -451,6 +497,7 @@ handle_registration(struct pie_iosurface *ios,
 	struct pie_iosurface_peer *peer;
 	struct registration *reg;
 	pid_t pid = audit_token_to_pid(*audit);
+	int32_t status;
 
 	if (msg->header.msgh_id != PIE_IOSURFACE_MSG_ID ||
 	    !(msg->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
@@ -478,18 +525,16 @@ handle_registration(struct pie_iosurface *ios,
 		return;
 	}
 
-	if (peer->registrations >= MAX_REGISTRATIONS_PER_CLIENT ||
-	    (ios->registration_count >= MAX_REGISTRATIONS &&
-	     !evict_for(ios, peer))) {
-		weston_log_scope_printf(ios->log,
-			"iosurface: pid %d: registration refused: %u of its "
-			"own, %u in all\n", pid, peer->registrations,
-			ios->registration_count);
-		refuse(&msg->header, ENOSPC);
+	reg = registration_new(ios, peer, &status);
+	if (!reg) {
+		if (status == ENOSPC)
+			weston_log_scope_printf(ios->log,
+				"iosurface: pid %d: registration refused: %u of its "
+				"own, %u in all\n", pid, peer->registrations,
+				ios->registration_count);
+		refuse(&msg->header, status);
 		return;
 	}
-
-	reg = xzalloc(sizeof *reg);
 	reg->peer = peer;
 	reg->token = msg->token;
 	reg->kind = msg->kind;
@@ -629,7 +674,7 @@ notifies_collect(struct pie_iosurface *ios)
 }
 
 static bool
-receive_notifications(struct pie_iosurface *ios)
+receive_notifications(struct pie_iosurface *ios, bool *gpu)
 {
 	bool any = false;
 
@@ -662,6 +707,11 @@ receive_notifications(struct pie_iosurface *ios)
 			mach_msg_destroy(&buf.header);
 			continue;
 		}
+		if (cookie == GPU_NOTIFY_COOKIE) {
+			ios->gpu_armed = 0;
+			*gpu = true;
+			continue;
+		}
 		any = true;
 		an = notify_from_cookie(ios, cookie);
 		if (an)
@@ -687,19 +737,23 @@ recheck_transactions(struct pie_iosurface *ios)
 	return true;
 }
 
+static void gpu_check(struct pie_iosurface *ios);
+
 static int
 mach_readable(int fd, uint32_t mask, void *data)
 {
 	struct pie_iosurface *ios = data;
 	struct timespec zero = { 0, 0 };
 	struct kevent kev[4];
-	bool notified;
+	bool notified, gpu = false;
 
 	receive_registrations(ios);
-	notified = receive_notifications(ios);
+	notified = receive_notifications(ios, &gpu);
 
 	kevent(fd, NULL, 0, kev, ARRAY_LENGTH(kev), &zero);
 
+	if (gpu)
+		gpu_check(ios);
 	if (notified)
 		recheck_transactions(ios);
 	return 0;
@@ -757,6 +811,8 @@ check_timer_handler(void *data)
 		else if (swept && !wl_list_empty(&ios->notifies))
 			check_later(ios, &ios->sweep_due, SWEEP_MS);
 	}
+	if (polled)
+		gpu_check(ios);
 	if (polled) {
 		ios->poll_ms = ios->gated_ready != ready ? POLL_MIN_MS :
 			       MIN(ios->poll_ms * 2, POLL_MAX_MS);
@@ -889,6 +945,14 @@ drm_format_for_iosurface(struct pie_iosurface *ios, IOSurfaceRef surface)
 	    !pie_iosurface_layout_valid(surface, info->bpp / 8))
 		return 0;
 	return format;
+}
+
+static bool
+renderer_fits(struct pie_iosurface *ios, IOSurfaceRef surface)
+{
+	return !ios->renderer.max_dimension ||
+	       (IOSurfaceGetWidth(surface) <= ios->renderer.max_dimension &&
+		IOSurfaceGetHeight(surface) <= ios->renderer.max_dimension);
 }
 
 static const char *
@@ -1098,7 +1162,9 @@ timeline_arm(struct pie_iosurface *ios, struct pie_timeline *t,
 		return false;
 	}
 
-	an = xzalloc(sizeof *an);
+	an = calloc(1, sizeof *an);
+	if (!an)
+		return false;
 	an->cookie = ++ios->next_cookie;
 	an->id = t->id;
 	an->point = point;
@@ -1194,11 +1260,102 @@ point_holds(struct pie_iosurface *ios, IOSurfaceTimelineID id,
 	return n;
 }
 
+static uint64_t
+gpu_submitted(struct pie_iosurface *ios)
+{
+	return ios->renderer.gpu_submitted ?
+	       ios->renderer.gpu_submitted(ios->renderer.data) : 0;
+}
+
+static bool
+gpu_reached(struct pie_iosurface *ios, uint64_t serial)
+{
+	uint64_t value;
+
+	if (serial <= ios->gpu_completed)
+		return true;
+	if (!ios->gpu_timeline)
+		return false;
+	value = IOSurfaceTimelineGetValue(ios->gpu_timeline);
+	if (value > ios->gpu_completed)
+		ios->gpu_completed = value;
+	return serial <= ios->gpu_completed;
+}
+
+static void
+gpu_wait(struct pie_iosurface *ios, uint64_t serial)
+{
+	kern_return_t kr;
+
+	if (!serial || !ios->gpu_timeline ||
+	    (ios->gpu_armed && ios->gpu_armed <= serial))
+		return;
+	kr = IOSurfaceTimelineNotify(ios->gpu_timeline, serial,
+				     ios->notify_port, GPU_NOTIFY_COOKIE);
+	if (kr == KERN_SUCCESS) {
+		ios->gpu_armed = serial;
+		return;
+	}
+	log_limited(ios, "IOSurfaceTimelineNotify for the GPU failed (0x%x): "
+		    "polling", kr);
+	check_later(ios, &ios->poll_due, POLL_MIN_MS);
+}
+
+static uint64_t
+gpu_holds_release(struct pie_iosurface *ios)
+{
+	struct pie_iosurface_gpu_hold *gh, *tmp;
+	uint64_t wait = 0;
+
+	wl_list_for_each_safe(gh, tmp, &ios->gpu_holds, link) {
+		if (!gpu_reached(ios, gh->serial)) {
+			if (!wait || gh->serial < wait)
+				wait = gh->serial;
+			continue;
+		}
+		wl_list_remove(&gh->link);
+		weston_buffer_reference(&gh->buffer, NULL,
+					BUFFER_WILL_NOT_BE_ACCESSED);
+		free(gh);
+	}
+	return wait;
+}
+
+static uint64_t
+release_ready_gpu(struct pie_iosurface *ios);
+
 static void
 release_ready(struct pie_iosurface *ios)
 {
+	uint64_t wait = release_ready_gpu(ios);
+
+	gpu_wait(ios, wait);
+	if (wait && gpu_reached(ios, wait))
+		gpu_check(ios);
+}
+
+static void
+gpu_check(struct pie_iosurface *ios)
+{
+	uint64_t wait, held;
+
+	for (unsigned int i = 0; i < 2; i++) {
+		wait = release_ready_gpu(ios);
+		held = gpu_holds_release(ios);
+		if (held && (!wait || held < wait))
+			wait = held;
+		gpu_wait(ios, wait);
+		if (!wait || !gpu_reached(ios, wait))
+			break;
+	}
+}
+
+static uint64_t
+release_ready_gpu(struct pie_iosurface *ios)
+{
 	struct deferred_release *dr, *tmp;
 	unsigned int blocked = 0;
+	uint64_t wait = 0;
 
 	wl_list_for_each_safe(dr, tmp, &ios->deferred_releases, link) {
 		IOSurfaceTimelineID id = dr->timeline->id;
@@ -1208,12 +1365,23 @@ release_ready(struct pie_iosurface *ios)
 			waits = ios->blocked[i] == id;
 		if (waits)
 			continue;
-		if (!dr->retired || point_holds(ios, id, dr->point) > 0) {
+		if (!dr->retired || point_holds(ios, id, dr->point) > 0 ||
+		    !gpu_reached(ios, dr->serial)) {
+			if (dr->retired && !point_holds(ios, id, dr->point) &&
+			    (!wait || dr->serial < wait))
+				wait = dr->serial;
 			if (blocked == ios->blocked_size) {
-				ios->blocked_size = ios->blocked_size ?
+				unsigned int size = ios->blocked_size ?
 						    2 * ios->blocked_size : 8;
-				ios->blocked = xrealloc(ios->blocked,
-					ios->blocked_size * sizeof *ios->blocked);
+				IOSurfaceTimelineID *grown =
+					realloc(ios->blocked, size * sizeof *grown);
+
+				if (!grown) {
+					check_later(ios, &ios->poll_due, POLL_MAX_MS);
+					break;
+				}
+				ios->blocked = grown;
+				ios->blocked_size = size;
 			}
 			ios->blocked[blocked++] = id;
 			continue;
@@ -1225,19 +1393,27 @@ release_ready(struct pie_iosurface *ios)
 		pie_timeline_unref(dr->timeline);
 		free(dr);
 	}
+	return wait;
 }
 
-static void
+static bool
 release_append(struct pie_iosurface *ios, struct pie_timeline *timeline,
 	       uint64_t point, bool committed)
 {
-	struct deferred_release *dr = xzalloc(sizeof *dr);
+	struct deferred_release *dr = calloc(1, sizeof *dr);
 
+	if (!dr) {
+		log_limited(ios, "no memory to hold a release point of timeline %u; "
+			    "it stays unsignalled", timeline->id);
+		return false;
+	}
 	dr->timeline = pie_timeline_ref(timeline);
 	dr->point = point;
+	dr->serial = gpu_submitted(ios);
 	dr->committed = committed;
 	dr->retired = !committed;
 	wl_list_insert(ios->deferred_releases.prev, &dr->link);
+	return true;
 }
 
 static bool
@@ -1246,7 +1422,13 @@ release_queue(struct pie_iosurface *ios, struct pie_timeline *timeline,
 {
 	if (timeline->owner && !queue_buffer(timeline->owner))
 		return false;
-	release_append(ios, timeline, point, true);
+	if (!release_append(ios, timeline, point, true)) {
+		if (timeline->owner) {
+			timeline->owner->queued--;
+			wl_client_post_no_memory(timeline->owner->client);
+		}
+		return false;
+	}
 	return true;
 }
 
@@ -1262,10 +1444,12 @@ point_cancel(struct pie_timeline **timeline, uint64_t *point)
 		wl_list_for_each_reverse(dr, &ios->deferred_releases, link) {
 			if (dr->timeline->id != (*timeline)->id)
 				continue;
-			if (dr->committed)
+			if (dr->committed) {
 				release_append(ios, *timeline, *point, false);
-			else
+			} else {
 				dr->point = MAX(dr->point, *point);
+				dr->serial = MAX(dr->serial, gpu_submitted(ios));
+			}
 			goto done;
 		}
 		if (point_holds(ios, (*timeline)->id, *point)) {
@@ -1291,6 +1475,7 @@ point_release(struct pie_timeline **timeline, uint64_t *point)
 			if (dr->retired || dr->timeline != *timeline || dr->point != *point)
 				continue;
 			dr->retired = true;
+			dr->serial = gpu_submitted(ios);
 			point_set(timeline, point, NULL, 0);
 			release_ready(ios);
 			return;
@@ -1303,8 +1488,10 @@ static struct pie_iosurface_hold *
 hold_new(struct pie_iosurface *ios, struct pie_timeline *timeline,
 	 uint64_t point)
 {
-	struct pie_iosurface_hold *h = xzalloc(sizeof *h);
+	struct pie_iosurface_hold *h = calloc(1, sizeof *h);
 
+	if (!h)
+		return NULL;
 	h->timeline = pie_timeline_ref(timeline);
 	h->point = point;
 	wl_list_insert(ios->holds.prev, &h->link);
@@ -1596,16 +1783,19 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 	}
 
 	format = drm_format_for_iosurface(ios, surface);
+	if (format && !renderer_fits(ios, surface))
+		format = 0;
 	modifier = IOSurfacePIEGetDRMModifier(surface);
 	why[0] = '\0';
 	if (!format) {
 		OSType pf = IOSurfaceGetPixelFormat(surface);
 
 		snprintf(why, sizeof why, "unsupported IOSurface pixel format "
-			 "0x%08x ('%c%c%c%c') or layout (%zu bytes a row)",
+			 "0x%08x ('%c%c%c%c'), layout (%zu bytes a row) or size %zux%zu",
 			 (unsigned int) pf, (pf >> 24) & 0xff,
 			 (pf >> 16) & 0xff, (pf >> 8) & 0xff, pf & 0xff,
-			 IOSurfaceGetBytesPerRow(surface));
+			 IOSurfaceGetBytesPerRow(surface),
+			 IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface));
 	} else if (!pair_supported(ios, format, modifier)) {
 		snprintf(why, sizeof why, "IOSurface %u: %s in layout %s was "
 			 "not advertised", IOSurfaceGetID(surface),
@@ -1623,14 +1813,16 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 		return;
 	}
 
-	buffer_resource = wl_resource_create(client, &wl_buffer_interface, 1, new_id);
+	buffer = calloc(1, sizeof *buffer);
+	buffer_resource = buffer ?
+		wl_resource_create(client, &wl_buffer_interface, 1, new_id) : NULL;
 	if (!buffer_resource) {
+		free(buffer);
 		CFRelease(surface);
 		wl_client_post_no_memory(client);
 		return;
 	}
 
-	buffer = xzalloc(sizeof *buffer);
 	buffer->iosurface = (void *) surface;
 	buffer->width = (int32_t) IOSurfaceGetWidth(surface);
 	buffer->height = (int32_t) IOSurfaceGetHeight(surface);
@@ -1703,16 +1895,17 @@ manager_import_timeline(struct wl_client *client, struct wl_resource *resource,
 		return;
 	}
 
-	timeline_resource =
+	timeline = calloc(1, sizeof *timeline);
+	timeline_resource = timeline ?
 		wl_resource_create(client, &pie_iosurface_timeline_v1_interface,
-				   wl_resource_get_version(resource), new_id);
+				   wl_resource_get_version(resource), new_id) : NULL;
 	if (!timeline_resource) {
+		free(timeline);
 		CFRelease(t);
 		wl_client_post_no_memory(client);
 		return;
 	}
 
-	timeline = xzalloc(sizeof *timeline);
 	timeline->refcount = 1;
 	timeline->timeline = t;
 	timeline->id = IOSurfaceTimelineGetID(t);
@@ -1793,17 +1986,21 @@ manager_get_surface_feedback(struct wl_client *client,
 	struct pie_iosurface_feedback *fb = surface->iosurface_feedback;
 	struct wl_resource *feedback;
 
+	if (!fb) {
+		fb = calloc(1, sizeof *fb);
+		if (!fb) {
+			wl_client_post_no_memory(client);
+			return;
+		}
+		wl_list_init(&fb->resources);
+		surface->iosurface_feedback = fb;
+	}
 	feedback = wl_resource_create(client,
 				      &pie_iosurface_feedback_v1_interface,
 				      wl_resource_get_version(resource), new_id);
 	if (!feedback) {
 		wl_client_post_no_memory(client);
 		return;
-	}
-	if (!fb) {
-		fb = xzalloc(sizeof *fb);
-		wl_list_init(&fb->resources);
-		surface->iosurface_feedback = fb;
 	}
 	wl_resource_set_implementation(feedback, &feedback_implementation,
 				       surface, feedback_resource_destroy);
@@ -1845,8 +2042,9 @@ pie_iosurface_feedback_send(struct weston_surface *surface,
 	free(fb->scanout_pairs);
 	fb->scanout_pairs = NULL;
 	fb->scanout_count = 0;
-	if (count > 0) {
-		fb->scanout_pairs = xcalloc(count, sizeof *pairs);
+	if (count > 0)
+		fb->scanout_pairs = calloc(count, sizeof *pairs);
+	if (fb->scanout_pairs) {
 		memcpy(fb->scanout_pairs, pairs, count * sizeof *pairs);
 		fb->scanout_count = count;
 	}
@@ -1982,7 +2180,7 @@ client_destroyed(struct wl_listener *listener, void *data)
 	client_disconnect(ic);
 }
 
-static void
+static bool
 watch_client(struct pie_iosurface *ios, struct wl_client *client)
 {
 	struct pie_iosurface_client *ic;
@@ -1990,22 +2188,29 @@ watch_client(struct pie_iosurface *ios, struct wl_client *client)
 	audit_token_t audit;
 
 	if (client_get(client) || !client_audit_token(client, &audit))
-		return;
+		return true;
 
+	ic = calloc(1, sizeof *ic);
+	if (!ic)
+		return false;
 	peer = peer_find(ios, &audit);
 	if (!peer) {
-		peer = xzalloc(sizeof *peer);
+		peer = calloc(1, sizeof *peer);
+		if (!peer) {
+			free(ic);
+			return false;
+		}
 		peer->audit = audit;
 		wl_list_insert(&ios->peers, &peer->link);
 	}
 	peer->clients++;
 
-	ic = xzalloc(sizeof *ic);
 	ic->client = client;
 	ic->peer = peer;
 	wl_list_insert(&ios->clients, &ic->link);
 	ic->destroy.notify = client_destroyed;
 	wl_client_add_destroy_late_listener(client, &ic->destroy);
+	return true;
 }
 
 static void
@@ -2025,7 +2230,10 @@ bind_manager(struct wl_client *client, void *data, uint32_t version,
 	wl_resource_set_implementation(resource, &manager_implementation,
 				       ios, NULL);
 
-	watch_client(ios, client);
+	if (!watch_client(ios, client)) {
+		wl_client_post_no_memory(client);
+		return;
+	}
 
 	pie_iosurface_manager_v1_send_rendezvous(resource, ios->service_name);
 	for (unsigned int i = 0; i < ios->pair_count; i++) {
@@ -2098,12 +2306,92 @@ ios_free(struct pie_iosurface *ios)
 	free(ios);
 }
 
+WL_EXPORT void
+pie_iosurface_set_renderer(const struct pie_iosurface_renderer *renderer)
+{
+	struct pie_iosurface *ios = the_ios;
+
+	if (!ios)
+		return;
+	if (ios->gpu_timeline) {
+		ios->gpu_completed = UINT64_MAX;
+		gpu_check(ios);
+		CFRelease(ios->gpu_timeline);
+	}
+	memset(&ios->renderer, 0, sizeof ios->renderer);
+	ios->gpu_timeline = NULL;
+	ios->gpu_completed = 0;
+	ios->gpu_armed = 0;
+	if (!renderer || !renderer->gpu_timeline)
+		return;
+	ios->renderer = *renderer;
+	ios->gpu_timeline = (IOSurfaceTimelineRef)CFRetain(renderer->gpu_timeline);
+	ios->gpu_completed = IOSurfaceTimelineGetValue(ios->gpu_timeline);
+}
+
+WL_EXPORT void
+pie_iosurface_gpu_completed(void)
+{
+	if (the_ios)
+		gpu_check(the_ios);
+}
+
+WL_EXPORT void
+pie_iosurface_renderer_destroyed(void)
+{
+	pie_iosurface_set_renderer(NULL);
+}
+
+WL_EXPORT struct pie_iosurface_gpu_hold *
+pie_iosurface_gpu_hold_new(void)
+{
+	return calloc(1, sizeof(struct pie_iosurface_gpu_hold));
+}
+
+WL_EXPORT void
+pie_iosurface_gpu_hold_free(struct pie_iosurface_gpu_hold *hold)
+{
+	free(hold);
+}
+
+WL_EXPORT bool
+pie_iosurface_gpu_hold_buffer(struct weston_buffer *buffer,
+			      struct pie_iosurface_gpu_hold **reserved)
+{
+	struct pie_iosurface *ios = the_ios;
+	struct pie_iosurface_gpu_hold *gh = NULL;
+	uint64_t serial;
+
+	if (!ios || !buffer)
+		return true;
+	serial = gpu_submitted(ios);
+	if (gpu_reached(ios, serial))
+		return true;
+	if (reserved && *reserved) {
+		gh = *reserved;
+		*reserved = NULL;
+	} else {
+		gh = calloc(1, sizeof *gh);
+	}
+	if (!gh) {
+		log_limited(ios, "no memory to hold a buffer for GPU serial %" PRIu64,
+			    serial);
+		return false;
+	}
+	gh->serial = serial;
+	weston_buffer_reference(&gh->buffer, buffer, BUFFER_MAY_BE_ACCESSED);
+	wl_list_insert(ios->gpu_holds.prev, &gh->link);
+	gpu_wait(ios, serial);
+	return true;
+}
+
 void
 pie_iosurface_shutdown(struct weston_compositor *compositor)
 {
 	struct pie_iosurface *ios = the_ios;
 	struct deferred_release *dr;
 	struct pie_iosurface_hold *h, *htmp;
+	uint64_t submitted;
 
 	if (!ios || ios->compositor != compositor)
 		return;
@@ -2114,7 +2402,22 @@ pie_iosurface_shutdown(struct weston_compositor *compositor)
 	}
 	wl_list_for_each(dr, &ios->deferred_releases, link)
 		dr->retired = true;
-	release_ready(ios);
+	submitted = gpu_submitted(ios);
+	if (!ios->gpu_timeline || gpu_reached(ios, submitted) ||
+	    IOSurfaceTimelineWait(ios->gpu_timeline, submitted, 0,
+				  SHUTDOWN_GPU_WAIT_NS) == KERN_SUCCESS)
+		ios->gpu_completed = UINT64_MAX;
+	else {
+		weston_log("iosurface: shutdown: the GPU did not complete serial %" PRIu64
+			   " within 2 s; Weston exits before it releases client buffers\n",
+			   submitted);
+		if (gpu_exit_handler)
+			gpu_exit_handler("the GPU did not complete within 2 s at exit");
+		_exit(EXIT_FAILURE);
+	}
+	gpu_check(ios);
+	if (ios->gpu_timeline)
+		CFRelease(ios->gpu_timeline);
 	the_ios = NULL;
 	ios_free(ios);
 }
@@ -2154,6 +2457,7 @@ pie_iosurface_setup(struct weston_compositor *ec,
 	ios->poll_ms = POLL_MIN_MS;
 	wl_list_init(&ios->deferred_releases);
 	wl_list_init(&ios->holds);
+	wl_list_init(&ios->gpu_holds);
 	wl_list_init(&ios->registrations);
 	wl_list_init(&ios->peers);
 	wl_list_init(&ios->clients);

@@ -138,13 +138,14 @@ Files-Included:
  libweston/renderer-borders.h
  libweston/renderer-gl/gl-renderer.h
  libweston/renderer-gl/meson.build
- libweston/renderer-vulkan/meson.build
- libweston/renderer-vulkan/vulkan-renderer.h
+ libweston/renderer-vulkan/*
  libweston/shell-utils/*
  libweston/surface-state.c
  libweston/timeline.c
  libweston/timeline.h
  libweston/touch-calibration.c
+ libweston/vertex-clipping.c
+ libweston/vertex-clipping.h
  libweston/weston-direct-display.c
  libweston/weston-log-file.c
  libweston/weston-log-flight-rec.c
@@ -488,6 +489,8 @@ License: MIT
 
 Files: libweston/clipboard.c
  libweston/noop-renderer.c
+ libweston/vertex-clipping.c
+ libweston/vertex-clipping.h
 Copyright: 2012 Intel Corporation
 License: MIT
 
@@ -640,6 +643,35 @@ License: MIT
 
 Files: libweston/renderer-gl/gl-renderer.h
 Copyright: 2012 John Kåre Alsaker
+License: MIT
+
+Files: libweston/renderer-vulkan/vulkan-pipeline.c
+Copyright: 2025 Erico Nunes
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+ 2019 Harish Krupo
+ 2019 Intel Corporation
+ 2021 Advanced Micro Devices, Inc.
+License: MIT
+
+Files: libweston/renderer-vulkan/vulkan-pixel-format.c
+Copyright: 2025 Erico Nunes
+License: MIT
+
+Files: libweston/renderer-vulkan/vulkan-renderer-internal.h
+Copyright: 2025 Erico Nunes
+ 2019 Collabora, Ltd.
+ 2019 Harish Krupo
+ 2019 Intel Corporation
+ 2021 Advanced Micro Devices, Inc.
+License: MIT
+
+Files: libweston/renderer-vulkan/vulkan-renderer.c
+Copyright: 2025 Erico Nunes
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
 License: MIT
 
 Files: libweston/renderer-vulkan/vulkan-renderer.h
@@ -811,6 +843,7 @@ Files: debian/build/obj/config.h
  debian/patches/0013-optional-sources.patch
  debian/patches/0014-data-icons.patch
  debian/patches/0016-pie-session.patch
+ debian/patches/0017-vulkan-build.patch
 Copyright: 2008-2012 Kristian Høgsberg
  2010-2012 Intel Corporation
  2010-2011 Benjamin Franzke
@@ -973,6 +1006,83 @@ Copyright: 2010-2012 Intel Corporation
  2026 The Blueberry Pie OS Authors
 License: MIT
 
+Files: debian/patches/0018-vulkan-pie-guards.patch
+ debian/patches/0022-vulkan-shm-pitch.patch
+Copyright: 2025 Erico Nunes
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0019-vulkan-frame-uniforms.patch
+Copyright: 2025 Erico Nunes
+ 2019 Collabora, Ltd.
+ 2019 Harish Krupo
+ 2019 Intel Corporation
+ 2021 Advanced Micro Devices, Inc.
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0020-vulkan-iosurface.patch
+Copyright: 2025 Erico Nunes
+ 2019 Collabora, Ltd.
+ 2019 Harish Krupo
+ 2019 Intel Corporation
+ 2021 Advanced Micro Devices, Inc.
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+ 2012 John Kåre Alsaker
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0021-pie-renderer-option.patch
+Copyright: 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2022-2025 Collabora, Ltd.
+ 2010-2011 Benjamin Franzke
+ 2013 Jason Ekstrand
+ 2017, 2018 General Electric Company
+ 2012, 2017, 2018, 2021 Collabora, Ltd.
+ 2012-2018, 2021 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0023-vulkan-limits.patch
+Copyright: 2025 Erico Nunes
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+ 2019 Harish Krupo
+ 2019 Intel Corporation
+ 2021 Advanced Micro Devices, Inc.
+ 2019 Collabora, Ltd.
+ 2012 John Kåre Alsaker
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0024-renderer-detach.patch
+Copyright: 2008-2011 Kristian Høgsberg
+ 2017, 2018 General Electric Company
+ 2012, 2017-2019, 2021 Collabora, Ltd.
+ 2025 Erico Nunes
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+ 2010-2011 Intel Corporation
+ 2012-2018, 2021 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0025-shutdown-animations.patch
+Copyright: 2011 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
 Files: debian/build/obj/protocol/text-cursor-position-client-protocol.h
  debian/build/obj/protocol/text-cursor-position-protocol.c
  debian/build/obj/protocol/text-cursor-position-server-protocol.h
@@ -985,6 +1095,9 @@ Files: debian/build/obj/protocol/text-cursor-position-client-protocol.h
  debian/build/obj/git-version.h
  debian/build/obj/clients/simple_vulkan_fragment_shader.spv.h
  debian/build/obj/clients/simple_vulkan_vertex_shader.spv.h
+ debian/build/obj/libweston/renderer-vulkan/vulkan_fragment_shader.spv.h
+ debian/build/obj/libweston/renderer-vulkan/vulkan_vertex_shader_surface.spv.h
+ debian/build/obj/libweston/renderer-vulkan/vulkan_vertex_shader_texcoord.spv.h
  debian/build/obj/meson-private/libweston-16.pc
  debian/build/obj/meson-private/libweston-16-protocols.pc
  debian/build/obj/meson-private/weston.pc

@@ -1,0 +1,105 @@
+Description: Drop the renderer's buffer when a surface detaches it
+ A commit that attaches no buffer unmaps the surface, and the surface has
+ no paint node to attach through. Add a renderer hook that the commit
+ calls. The Vulkan renderer hands an IOSurface buffer to the GPU hold,
+ so the client gets it back once the GPU completes the frames that read
+ it, trims idle IOSurface copies over their memory budget, and drops its
+ SHM texture. A detached surface stops waiting for memory.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -26,6 +26,7 @@
+  */
+ /* Modified 2026-12-14: Declare repaint timing, animation cleanup and PIE button dispatch. */
+ /* Modified 2026-12-17: Declare PIE gamepad focus and seat hooks. */
++/* Modified 2026-12-18: Let renderers drop their buffer when a surface detaches it. */
+ 
+ #ifndef LIBWESTON_INTERNAL_H
+ #define LIBWESTON_INTERNAL_H
+@@ -99,6 +100,10 @@
+ 
+ 	void (*flush_damage)(struct weston_paint_node *pnode);
+ 	void (*attach)(struct weston_paint_node *pnode);
++
++	/** Drops the renderer's reference to a surface's buffer after a
++	 * commit attaches no buffer. May be NULL. */
++	void (*detach)(struct weston_surface *surface);
+ 	void (*destroy)(struct weston_compositor *ec);
+ 
+ 	/** See weston_surface_copy_content() */
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -40,6 +40,7 @@
+  * retry surfaces that wait for memory, destroy cached IOSurface states with the renderer, refuse
+  * client buffers and regions the device cannot draw, allocate client state fallibly, report
+  * Vulkan errors from client-driven paths and stop on device loss. */
++/* Modified 2026-12-18: Drop the buffer of a surface that detaches it. */
+ 
+ #include "config.h"
+ 
+@@ -4755,6 +4756,34 @@
+ #endif
+ 
+ static void
++vulkan_renderer_detach(struct weston_surface *surface)
++{
++	struct vulkan_surface_state *vs = surface->renderer_state;
++	struct weston_buffer *buffer;
++
++	if (!vs)
++		return;
++#ifdef HAVE_PIE_IOSURFACE
++	wl_list_remove(&vs->waiting_link);
++	wl_list_init(&vs->waiting_link);
++#endif
++	if (!vs->buffer_ref.buffer)
++		return;
++	buffer = vs->buffer_ref.buffer;
++	if (vs->buffer && buffer->type == WESTON_BUFFER_SHM)
++		destroy_buffer_state(vs->buffer);
++#ifdef HAVE_PIE_IOSURFACE
++	else if (vs->buffer && vs->buffer->iosurface_buffer)
++		release_iosurface_state(get_renderer(surface->compositor), vs->buffer);
++	if (buffer->type == WESTON_BUFFER_IOSURFACE)
++		pie_iosurface_gpu_hold_buffer(buffer, &vs->gpu_hold);
++#endif
++	vs->buffer = NULL;
++	weston_buffer_reference(&vs->buffer_ref, NULL, BUFFER_WILL_NOT_BE_ACCESSED);
++	weston_buffer_release_reference(&vs->buffer_release_ref, NULL);
++}
++
++static void
+ vulkan_renderer_attach(struct weston_paint_node *pnode)
+ {
+ 	struct weston_surface *es = pnode->surface;
+@@ -6475,6 +6504,7 @@
+ 	vr->base.destroy_renderbuffer = vulkan_renderer_destroy_renderbuffer;
+ 	vr->base.flush_damage = vulkan_renderer_flush_damage;
+ 	vr->base.attach = vulkan_renderer_attach;
++	vr->base.detach = vulkan_renderer_detach;
+ 	vr->base.destroy = vulkan_renderer_destroy;
+ 	vr->base.buffer_init = vulkan_renderer_buffer_init;
+ 	vr->base.can_render_straight_alpha = vulkan_renderer_can_render_straight_alpha;
+--- a/libweston/surface-state.c
++++ b/libweston/surface-state.c
+@@ -27,6 +27,7 @@
+  */
+ /* Modified 2026-12-14: Queue synchronized content, timing, positions and stacking on IOSurface timelines. */
+ /* Modified 2026-12-17: Track queued IOSurfaces through state changes. */
++/* Modified 2026-12-18: Tell the renderer when a commit attaches no buffer. */
+ 
+ #include "config.h"
+ 
+@@ -249,6 +250,9 @@
+ 			status |= WESTON_SURFACE_DIRTY_SIZE;
+ 		}
+ 
++		if (surface->compositor->renderer &&
++		    surface->compositor->renderer->detach)
++			surface->compositor->renderer->detach(surface);
+ 		weston_buffer_reference(&surface->buffer_ref, NULL,
+ 					BUFFER_WILL_NOT_BE_ACCESSED);
+ 

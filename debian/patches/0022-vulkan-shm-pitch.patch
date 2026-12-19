@@ -1,0 +1,157 @@
+Description: Size Vulkan SHM uploads by the buffer pitch
+ Reuse a surface's SHM texture only for a buffer with the same pitch,
+ so the staging buffer always holds the whole buffer. Start a partial
+ upload at the damaged rectangle's offset in pitch-sized rows. Compute
+ staging sizes in 64 bits. Copy the rows of a buffer whose byte stride
+ holds a partial pixel into the staging buffer one by one, and upload it
+ whole.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -33,6 +33,8 @@
+  * Release client IOSurfaces after the GPU reads them.
+  * Upload client IOSurfaces from the CPU when the GPU cannot import them, and retry failed uploads.
+  * Take client IOSurfaces from the foreign queue family in the general layout. */
++/* Modified 2026-12-18: Size SHM uploads by the buffer pitch. Copy rows whose byte stride holds
++ * a partial pixel into the staging buffer one by one. */
+ 
+ #include "config.h"
+ 
+@@ -238,6 +240,7 @@
+ 	/* Only needed between attach() and flush_damage() */
+ 	uint32_t vulkan_format[3];
+ 	uint32_t pitch; /* plane 0 pitch in pixels */
++	uint32_t shm_stride;
+ 	uint32_t offset[3]; /* per-plane pitch in bytes */
+ 
+ 	enum vulkan_pipeline_texture_variant pipeline_variant;
+@@ -1330,7 +1333,7 @@
+ 	const VkExtent3D image_extent = { xcopy, ycopy, 1 };
+ 
+ 	const VkBufferImageCopy region = {
+-		.bufferOffset = ((buffer_width * yoff) + xoff) * (bpp/8),
++		.bufferOffset = ((VkDeviceSize)pitch * yoff + xoff) * (bpp / 8),
+ 		.bufferRowLength = pitch,
+ 		.bufferImageHeight = buffer_height,
+ 		.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -3091,7 +3094,7 @@
+ 	const VkExtent3D image_extent = { xcopy, ycopy, 1 };
+ 
+ 	const VkBufferImageCopy region = {
+-		.bufferOffset = ((buffer_width * yoff) + xoff) * (bpp/8),
++		.bufferOffset = ((VkDeviceSize)pitch * yoff + xoff) * (bpp / 8),
+ 		.bufferRowLength = pitch,
+ 		.bufferImageHeight = buffer_height,
+ 		.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -3111,11 +3114,12 @@
+ 		     VkImageLayout expected_layout,
+ 		     const struct pixel_format_info *pixel_format,
+ 		     uint32_t buffer_width, uint32_t buffer_height,
+-		     uint32_t pitch, const void * const pixels,
++		     uint32_t pitch, uint32_t src_stride, const void * const pixels,
+ 		     uint32_t xoff, uint32_t yoff,
+ 		     uint32_t xcopy, uint32_t ycopy)
+ {
+-	VkDeviceSize image_size = pitch * buffer_height * (pixel_format->bpp/8);
++	VkDeviceSize image_size = (VkDeviceSize)pitch * buffer_height * (pixel_format->bpp / 8);
++	size_t row = (size_t)pitch * (pixel_format->bpp / 8);
+ 	VkResult result;
+ 
+ 	vkWaitForFences(vr->dev, 1, &texture->upload_fence, VK_TRUE, UINT64_MAX);
+@@ -3123,7 +3127,13 @@
+ 
+ 	assert(pixels);
+ 
+-	memcpy(texture->staging_map, pixels, (size_t)image_size);
++	if (!src_stride || src_stride == row)
++		memcpy(texture->staging_map, pixels, (size_t)image_size);
++	else
++		for (uint32_t y = 0; y < buffer_height; y++)
++			memcpy((uint8_t *)texture->staging_map + row * y,
++			       (const uint8_t *)pixels + (size_t)src_stride * y,
++			       MIN(row, (size_t)src_stride));
+ 
+ 	const VkCommandBufferBeginInfo begin_info = {
+ 		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+@@ -3173,7 +3183,7 @@
+ 			 uint32_t pitch, const void * const pixels)
+ {
+ 	update_texture_image(vr, texture, expected_layout, pixel_format,
+-			     buffer_width, buffer_height, pitch, pixels,
++			     buffer_width, buffer_height, pitch, 0, pixels,
+ 			     0, 0, buffer_width, buffer_height);
+ }
+ 
+@@ -3183,7 +3193,7 @@
+ 		     const struct pixel_format_info *pixel_format,
+ 		     uint32_t buffer_width, uint32_t buffer_height, uint32_t pitch)
+ {
+-	VkDeviceSize image_size = pitch * buffer_height * (pixel_format->bpp/8);
++	VkDeviceSize image_size = (VkDeviceSize)pitch * buffer_height * (pixel_format->bpp / 8);
+ 	VkResult result;
+ 
+ 	const VkFenceCreateInfo fence_info = {
+@@ -3257,7 +3267,8 @@
+ 
+ 	data = wl_shm_buffer_get_data(buffer->shm_buffer);
+ 
+-	if (vb->needs_full_upload || quirks->force_full_upload) {
++	if (vb->needs_full_upload || quirks->force_full_upload ||
++	    vb->shm_stride != (uint64_t)vb->pitch * (buffer->pixel_format->bpp / 8)) {
+ 		wl_shm_buffer_begin_access(buffer->shm_buffer);
+ 
+ 		for (int j = 0; j < vb->num_textures; j++) {
+@@ -3267,9 +3278,10 @@
+ 			uint32_t buffer_width = buffer->width / hsub;
+ 			uint32_t buffer_height = buffer->height / vsub;
+ 
+-			update_texture_image_all(vr, &vb->texture, VK_IMAGE_LAYOUT_UNDEFINED,
+-						 buffer->pixel_format, buffer_width, buffer_height,
+-						 vb->pitch, pixels);
++			update_texture_image(vr, &vb->texture, VK_IMAGE_LAYOUT_UNDEFINED,
++					     buffer->pixel_format, buffer_width, buffer_height,
++					     vb->pitch, vb->num_textures == 1 ? vb->shm_stride : 0,
++					     pixels, 0, 0, buffer_width, buffer_height);
+ 		}
+ 		wl_shm_buffer_end_access(buffer->shm_buffer);
+ 		goto done;
+@@ -3293,7 +3305,7 @@
+ 
+ 			update_texture_image(vr, &vb->texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+ 					     buffer->pixel_format, buffer->width / hsub, buffer->height / vsub,
+-					     vb->pitch, pixels, xoff, yoff, xcopy, ycopy);
++					     vb->pitch, 0, pixels, xoff, yoff, xcopy, ycopy);
+ 		}
+ 	}
+ 	wl_shm_buffer_end_access(buffer->shm_buffer);
+@@ -3346,7 +3358,7 @@
+ 		pipeline_variant = PIPELINE_VARIANT_RGBA;
+ 
+ 	assert(bpp > 0 && !(bpp & 7));
+-	pitch = buffer->stride / (bpp / 8);
++	pitch = buffer->stride % (bpp / 8) ? (uint32_t)buffer->width : buffer->stride / (bpp / 8);
+ 
+ 	vulkan_format[0] = buffer->pixel_format->vulkan_format;
+ 	vulkan_format[1] = buffer->pixel_format->vulkan_format;
+@@ -3359,8 +3371,8 @@
+ 	if (vs->buffer &&
+ 	    buffer->width == old_buffer->width &&
+ 	    buffer->height == old_buffer->height &&
+-	    buffer->pixel_format == old_buffer->pixel_format) {
+-		vs->buffer->pitch = pitch;
++	    buffer->pixel_format == old_buffer->pixel_format &&
++	    vs->buffer->pitch == pitch && vs->buffer->shm_stride == (uint32_t)buffer->stride) {
+ 		memcpy(vs->buffer->offset, offset, sizeof(offset));
+ 		return;
+ 	}
+@@ -3376,6 +3388,7 @@
+ 	pixman_region32_init(&vb->texture_damage);
+ 
+ 	vb->pitch = pitch;
++	vb->shm_stride = buffer->stride;
+ 	vb->pipeline_variant = pipeline_variant;
+ 	ARRAY_COPY(vb->offset, offset);
+ 	ARRAY_COPY(vb->vulkan_format, vulkan_format);

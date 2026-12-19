@@ -1,3 +1,40 @@
+weston (16.0.1+ds1-4) blueberry-pie-os; urgency=medium
+
+  * Build the Vulkan renderer. Guard its GBM, DMA-BUF, sync_file and DRM
+    device code for PIE.
+  * Write Vulkan paint node uniforms to per-frame buffers.
+  * Render PIE outputs into their IOSurfaces with Vulkan. Pass the render
+    timeline point to the display service once the GPU queue has taken
+    the repaint. Reuse an output IOSurface after the GPU completes it.
+  * Sample client IOSurfaces with Vulkan. Copy each commit to an
+    optimal-tiling image on GPUs that cannot sample LINEAR images. Upload
+    from the CPU when the GPU can import an IOSurface neither way. Retry a
+    failed CPU upload every second.
+  * Release client IOSurfaces after the GPU completes the frames that
+    read them, for both release points and wl_buffer.release, also when
+    a surface detaches its buffer and when Weston exits. Exit with status
+    1 when the GPU does not complete within 2 s at exit.
+  * Size Vulkan SHM uploads by the buffer pitch. Copy rows whose stride
+    holds a partial pixel one by one.
+  * Limit Vulkan memory objects, the buffers each repaint references and
+    the memory of IOSurface copies, and evict idle IOSurface imports. Draw
+    what does not fit in a later repaint. Draw a surface that waited for
+    memory once memory frees. Refuse SHM buffers whose stride is shorter
+    than a row. Report Vulkan errors from client requests. End Weston
+    with status 75 on device loss or a stopped GPU.
+  * Require Mesa 26.2.5+ds1-4 or later, whose IOSurface timelines signal
+    when the GPU work completes.
+  * Select the Vulkan renderer for the PIE backend with renderer=vulkan or
+    --renderer=vulkan. Start pixman when Vulkan cannot start or the display
+    copies frames. Keep pixman as the default.
+  * pie-weston starts pixman until the next boot after two Vulkan
+    failures within a minute. Weston records the failures, also a start
+    that falls back to pixman and a GPU that does not complete at exit.
+  * Drop the done callbacks of view animations left at compositor
+    shutdown, so Weston exits cleanly while a fade runs.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 18 Dec 2026 00:00:00 +0000
+
 weston (16.0.1+ds1-3) blueberry-pie-os; urgency=medium
 
   * Reduce repaint cost for large client IOSurfaces.

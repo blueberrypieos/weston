@@ -1,0 +1,235 @@
+Description: Pass the renderer choice to the PIE backend
+ Accept the pixman and Vulkan renderers. When pie-weston names a record
+ file, append a line to it when the Vulkan renderer ends Weston with
+ status 75, when Weston crashes while Vulkan runs, when the GPU does not
+ complete its last frames at exit, and when the backend tried the Vulkan
+ renderer and it did not start. Record a failure once. Write only to a
+ regular file that the user owns with mode 0600. Add
+ weston_compositor_get_renderer_type() for the frontend.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -28,11 +28,15 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-14: Configure PIE displays, handle output retries and select Darwin clocks. */
++/* Modified 2026-12-18: Pass the pixman or Vulkan renderer choice to the PIE backend. Record
++ * Vulkan renderer failures and crashes for pie-weston. */
+ 
+ #include "config.h"
+ 
+ #include <unistd.h>
+ #include <signal.h>
++#include <fcntl.h>
++#include <time.h>
+ #include <errno.h>
+ #include <dlfcn.h>
+ #include <stdint.h>
+@@ -4977,6 +4981,120 @@
+ 	return 0;
+ }
+ 
++#define PIE_VULKAN_EXIT_FAILED 75
++
++static const char *pie_vulkan_record;
++static char pie_vulkan_boot[40];
++static volatile sig_atomic_t pie_vulkan_active;
++
++static size_t
++pie_vulkan_append(char *line, size_t n, size_t size, const char *text)
++{
++	while (*text && n + 1 < size)
++		line[n++] = *text++;
++	return n;
++}
++
++static void
++pie_vulkan_record_failure(const char *reason)
++{
++	char line[256], digits[24];
++	unsigned long long now = (unsigned long long)time(NULL);
++	size_t n = 0, d = sizeof(digits) - 1;
++	struct stat st;
++	int fd;
++
++	digits[d] = '\0';
++	do {
++		digits[--d] = '0' + now % 10;
++		now /= 10;
++	} while (now && d);
++	n = pie_vulkan_append(line, n, sizeof(line), pie_vulkan_boot);
++	n = pie_vulkan_append(line, n, sizeof(line), " ");
++	n = pie_vulkan_append(line, n, sizeof(line), digits + d);
++	n = pie_vulkan_append(line, n, sizeof(line), " ");
++	n = pie_vulkan_append(line, n, sizeof(line), reason);
++	line[n++] = '\n';
++	fd = open(pie_vulkan_record,
++		  O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
++	if (fd < 0)
++		return;
++	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
++	    (st.st_mode & 077) || st.st_nlink != 1) {
++		close(fd);
++		return;
++	}
++	if (write(fd, line, n) < 0)
++		n = 0;
++	close(fd);
++}
++
++static void
++pie_vulkan_crash(int signal_number)
++{
++	char reason[] = "Weston stopped on signal 00";
++	size_t end = sizeof(reason) - 3;
++
++	if (pie_vulkan_active) {
++		if (signal_number >= 10)
++			reason[end++] = '0' + signal_number / 10 % 10;
++		reason[end++] = '0' + signal_number % 10;
++		reason[end] = '\0';
++		pie_vulkan_record_failure(reason);
++	}
++	raise(signal_number);
++}
++
++static void
++pie_vulkan_gpu_exit(const char *reason)
++{
++	if (pie_vulkan_active)
++		pie_vulkan_record_failure(reason);
++}
++
++static void
++pie_vulkan_watch(void)
++{
++	static const int crashes[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS };
++	const char *record = getenv("PIE_WESTON_VULKAN_RECORD");
++	const char *boot = getenv("PIE_WESTON_BOOT");
++	struct sigaction action = { 0 };
++
++	if (!record || record[0] != '/' || !boot || !boot[0] ||
++	    strlen(boot) >= sizeof(pie_vulkan_boot) ||
++	    strspn(boot, "0123456789ABCDEFabcdef-") != strlen(boot))
++		return;
++	pie_vulkan_record = record;
++	strcpy(pie_vulkan_boot, boot);
++	pie_vulkan_active = 1;
++	action.sa_handler = pie_vulkan_crash;
++	action.sa_flags = SA_RESETHAND | SA_NODEFER;
++	sigemptyset(&action.sa_mask);
++	for (unsigned i = 0; i < ARRAY_LENGTH(crashes); i++)
++		sigaction(crashes[i], &action, NULL);
++	weston_pie_set_gpu_exit_handler(pie_vulkan_gpu_exit);
++}
++
++static void
++pie_vulkan_record_exit(const char *log)
++{
++	const char *marker = "Vulkan renderer failed: ";
++	char line[512], reason[200] = "the Vulkan renderer failed";
++	FILE *file = log ? fopen(log, "r") : NULL;
++
++	while (file && fgets(line, sizeof(line), file)) {
++		char *found = strstr(line, marker);
++
++		if (!found)
++			continue;
++		found[strcspn(found, "\n")] = '\0';
++		snprintf(reason, sizeof(reason), "%s", found);
++	}
++	if (file)
++		fclose(file);
++	pie_vulkan_record_failure(reason);
++}
++
+ static int
+ load_pie_backend(struct weston_compositor *compositor,
+ 		 enum weston_renderer_type renderer)
+@@ -4984,13 +5102,23 @@
+ 	struct weston_pie_backend_config config = {
+ 		.base.struct_version = WESTON_PIE_BACKEND_CONFIG_VERSION,
+ 		.base.struct_size = sizeof(config),
++		.renderer = renderer,
+ 	};
+-	if (renderer != WESTON_RENDERER_AUTO && renderer != WESTON_RENDERER_PIXMAN) {
+-		weston_log("pie: select the pixman renderer\n");
++	if (renderer != WESTON_RENDERER_AUTO && renderer != WESTON_RENDERER_PIXMAN &&
++	    renderer != WESTON_RENDERER_VULKAN) {
++		weston_log("pie: select the pixman or vulkan renderer\n");
+ 		return -1;
+ 	}
+-	return wet_compositor_load_backend(compositor, WESTON_BACKEND_PIE,
+-		&config.base, simple_heads_changed, pie_backend_output_configure) ? 0 : -1;
++	if (renderer == WESTON_RENDERER_VULKAN)
++		pie_vulkan_watch();
++	if (!wet_compositor_load_backend(compositor, WESTON_BACKEND_PIE,
++		&config.base, simple_heads_changed, pie_backend_output_configure))
++		return -1;
++	if (pie_vulkan_active && config.vulkan_failed)
++		pie_vulkan_record_failure("the Vulkan renderer did not start");
++	pie_vulkan_active = pie_vulkan_active &&
++		weston_compositor_get_renderer_type(compositor) == WESTON_RENDERER_VULKAN;
++	return 0;
+ }
+ 
+ static int
+@@ -5671,6 +5799,12 @@
+ 	ret = wet.compositor->exit_code;
+ 
+ out:
++	if (pie_vulkan_active && wet.compositor &&
++	    wet.compositor->exit_code == PIE_VULKAN_EXIT_FAILED) {
++		pie_vulkan_record_exit(log);
++		pie_vulkan_active = 0;
++		ret = PIE_VULKAN_EXIT_FAILED;
++	}
+ 	wet_compositor_destroy_backend_callbacks(&wet);
+ 
+ 	/* free(NULL) is valid, and it won't be NULL if it's used */
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -26,6 +26,7 @@
+  */
+ /* Modified 2026-12-14: Declare IOSurface, subsurface commit, display and input state. */
+ /* Modified 2026-12-17: Declare IOSurface queue, subsurface commit, display and input state. */
++/* Modified 2026-12-18: Report the type of the renderer in use. */
+ 
+ #ifndef _WAYLAND_SYSTEM_COMPOSITOR_H_
+ #define _WAYLAND_SYSTEM_COMPOSITOR_H_
+@@ -2641,6 +2642,9 @@
+ weston_compositor_exit(struct weston_compositor *ec);
+ void *
+ weston_compositor_get_user_data(struct weston_compositor *compositor);
++enum weston_renderer_type
++weston_compositor_get_renderer_type(struct weston_compositor *compositor);
++
+ void
+ weston_compositor_exit_with_code(struct weston_compositor *compositor,
+ 				 int exit_code);
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -27,6 +27,7 @@
+  */
+ /* Modified 2026-12-14: Manage IOSurface lifetimes, subsurface links, repaint timers and output feedback. */
+ /* Modified 2026-12-17: Keep callbacks and feedback pending on a held repaint. */
++/* Modified 2026-12-18: Report the type of the renderer in use. */
+ 
+ #include "config.h"
+ 
+@@ -10810,6 +10811,12 @@
+  * \sa weston_compositor_exit
+  * \ingroup compositor
+  */
++WL_EXPORT enum weston_renderer_type
++weston_compositor_get_renderer_type(struct weston_compositor *compositor)
++{
++	return compositor->renderer ? compositor->renderer->type : WESTON_RENDERER_AUTO;
++}
++
+ WL_EXPORT void
+ weston_compositor_exit_with_code(struct weston_compositor *compositor,
+ 				 int exit_code)

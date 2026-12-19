@@ -14,3 +14,12 @@
 0014-data-icons.patch
 0015-gamepad.patch
 0016-pie-session.patch
+0017-vulkan-build.patch
+0018-vulkan-pie-guards.patch
+0019-vulkan-frame-uniforms.patch
+0020-vulkan-iosurface.patch
+0021-pie-renderer-option.patch
+0022-vulkan-shm-pitch.patch
+0023-vulkan-limits.patch
+0024-renderer-detach.patch
+0025-shutdown-animations.patch

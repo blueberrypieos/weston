@@ -30,6 +30,7 @@
 #include "libweston-internal.h"
 #include "pixel-formats.h"
 #include "pixman-renderer.h"
+#include "renderer-vulkan/vulkan-renderer.h"
 #include "presentation-time-server-protocol.h"
 #include "shared/helpers.h"
 #undef NSEC_PER_SEC
@@ -49,6 +50,7 @@
 #include "service-wait.h"
 #include "enable-retry.h"
 #include "busy-wait.h"
+#include "render-wait.h"
 #include "output-mode.h"
 
 #define PIE_RPC_TIMEOUT 1000
@@ -94,6 +96,7 @@ struct pie_frame {
 	char connector[sizeof(((struct gpud_display_output *)0)->name)];
 	IOSurfaceTimelineRef release;
 	mach_port_t release_port;
+	uint64_t render_point;
 };
 struct pie_head {
 	struct weston_head base;
@@ -117,9 +120,10 @@ struct pie_output {
 	struct pie_frame_queue frames;
 	struct pie_atomic_tested tested;
 	enum pie_frame_path path;
-	struct wl_event_source *start_idle, *busy_timer;
-	uint64_t submitted_at;
+	struct wl_event_source *start_idle, *busy_timer, *render_timer;
+	uint64_t submitted_at, slots_rendering_since;
 	struct pie_busy_wait busy;
+	struct pie_render_wait render;
 	bool active, renderer_ready, full_damage, scanout_blocked, retry_repaint, modeset, reprobe_compose;
 };
 struct pie_backend {
@@ -159,6 +163,12 @@ static void pie_import_destroy(struct pie_import *import);
 static int pie_import_release_handle(struct pie_import *import);
 static void pie_collect(struct pie_backend *b);
 static int pie_rpc(struct pie_backend *b, struct gpud_display_request *req, union pie_reply *reply);
+
+static bool
+pie_vulkan(const struct pie_backend *b)
+{
+	return b->compositor->renderer->type == WESTON_RENDERER_VULKAN;
+}
 
 static uint64_t
 pie_now(void)
@@ -1167,18 +1177,46 @@ pie_frame_test(struct pie_output *o, struct pie_frame *f)
 static int
 pie_replace_retired_slot(struct pie_output *output);
 
+static void
+pie_vulkan_failed(struct pie_backend *b, const char *what, const char *name)
+{
+	weston_log("Vulkan renderer failed: %s on %s; Weston exits with status %d\n",
+		what, name, VULKAN_RENDERER_EXIT_FAILED);
+	weston_compositor_exit_with_code(b->compositor, VULKAN_RENDERER_EXIT_FAILED);
+}
+
+static bool
+pie_slot_rendering(struct pie_output *o, const struct pie_slot *slot)
+{
+	struct weston_compositor *compositor = o->backend->compositor;
+	if (!pie_vulkan(o->backend) || !slot->renderbuffer) return false;
+	const struct vulkan_renderer_interface *vulkan = compositor->renderer->vulkan;
+	uint64_t point = vulkan->render_point(slot->renderbuffer);
+	IOSurfaceTimelineRef timeline = vulkan->render_timeline(compositor);
+	return point && timeline && IOSurfaceTimelineGetValue(timeline) < point;
+}
+
 static struct pie_frame *
 pie_composed_frame(struct pie_output *o)
 {
 	pie_collect(o->backend);
 	int slot = -EBUSY;
+	bool rendering = false;
 	for (unsigned i = 0; i < ARRAY_LENGTH(o->slots); i++) {
 		if (!o->slots[i].import) {
 			slot = -EINVAL;
 			continue;
 		}
-		if (!o->slots[i].import->users) { slot = i; break; }
+		if (o->slots[i].import->users) continue;
+		if (pie_slot_rendering(o, &o->slots[i])) {
+			rendering = true;
+			continue;
+		}
+		slot = i;
+		break;
 	}
+	if (pie_render_stuck(&o->slots_rendering_since, slot == -EBUSY && rendering, pie_now()))
+		pie_vulkan_failed(o->backend, "the GPU did not finish a repaint within 2 s", o->base.name);
 	if (slot == -EBUSY && o->modeset)
 		slot = pie_replace_retired_slot(o);
 	if (slot == -EBUSY) o->path = PIE_FRAME_WAIT;
@@ -1305,6 +1343,25 @@ pie_assign_planes(struct weston_output *base)
 	}
 }
 
+static bool
+pie_frame_render_done(struct pie_output *o, struct pie_frame *f)
+{
+	struct weston_compositor *compositor = o->backend->compositor;
+	const struct vulkan_renderer_interface *vulkan = compositor->renderer->vulkan;
+	struct pie_layer *l = &f->layers[0];
+	uint64_t point = vulkan->render_point(o->slots[f->slot].renderbuffer);
+	IOSurfaceTimelineRef timeline = vulkan->render_timeline(compositor);
+	if (!point || !timeline || l->acquire || l->import != o->slots[f->slot].import) return false;
+	l->acquire = IOSurfaceTimelineCreateMachPort(timeline);
+	if (!MACH_PORT_VALID(l->acquire)) {
+		l->acquire = MACH_PORT_NULL;
+		return false;
+	}
+	l->state.acquire_value = point;
+	f->render_point = point;
+	return true;
+}
+
 static int
 pie_repaint(struct weston_output *base)
 {
@@ -1327,12 +1384,14 @@ pie_repaint(struct weston_output *base)
 	if (!f->direct) {
 		if (o->full_damage || (o->frames.current && (o->frames.current->direct || o->frames.current->count != f->count)))
 			pixman_region32_union(&damage, &damage, &base->region);
-		if (IOSurfaceLock(o->slots[f->slot].surface, 0, NULL) != KERN_SUCCESS) {
+		bool vulkan = pie_vulkan(b);
+		if (!vulkan && IOSurfaceLock(o->slots[f->slot].surface, 0, NULL) != KERN_SUCCESS) {
 			pixman_region32_fini(&damage);
 			goto failed;
 		}
 		b->compositor->renderer->repaint_output(base, &damage, o->slots[f->slot].renderbuffer);
-		if (IOSurfaceUnlock(o->slots[f->slot].surface, 0, NULL) != KERN_SUCCESS) {
+		if (vulkan ? base->will_repaint && !pie_frame_render_done(o, f) :
+		    IOSurfaceUnlock(o->slots[f->slot].surface, 0, NULL) != KERN_SUCCESS) {
 			pixman_region32_fini(&damage);
 			goto failed;
 		}
@@ -1362,43 +1421,81 @@ failed:
 	return -1;
 }
 
+static bool
+pie_render_pending(struct pie_backend *b, uint64_t point)
+{
+	IOSurfaceTimelineRef timeline = b->compositor->renderer->vulkan->render_timeline(b->compositor);
+	return timeline && IOSurfaceTimelineWait(timeline, point, kIOSurfaceTimelineWaitPending, 0) == KERN_SUCCESS;
+}
+
+static void
+pie_output_send(struct pie_backend *b, struct pie_output *o)
+{
+	struct gpud_display_request r;
+	union pie_reply reply;
+	struct pie_frame *f = o->frames.pending;
+	if (!f || f->submitted) return;
+	if (f->render_point) {
+		switch (pie_render_wait_step(&o->render, f->cookie, pie_render_pending(b, f->render_point), pie_now())) {
+		case PIE_RENDER_POLL:
+			wl_event_source_timer_update(o->render_timer, pie_render_poll_ms(&o->render));
+			return;
+		case PIE_RENDER_FAILED:
+		case PIE_RENDER_TIMEOUT:
+			weston_log("pie: %s: repaint %" PRIu64 " was not submitted to the GPU within 1 s\n",
+				o->base.name, f->render_point);
+			if (o->render.timeouts >= PIE_RENDER_WAIT_FAILURES)
+				pie_vulkan_failed(b, "repaints were not submitted to the GPU three times in a row",
+					o->base.name);
+			pie_pending_failed(o, GPUD_DISPLAY_ETIMEDOUT);
+			return;
+		case PIE_RENDER_SEND:
+			break;
+		}
+	}
+	struct pie_buffer_use previous[GPUD_DISPLAY_MAX_PLANES];
+	int ret = f->tested ? 0 : pie_frame_test(o, f);
+	if (!ret && !pie_frame_encode(o, f, &r, false)) ret = GPUD_DISPLAY_EINVAL;
+	if (!ret) {
+		o->submitted_at = pie_now();
+		for (unsigned i = 0; i < f->count; i++) previous[i] = f->layers[i].import->use;
+		for (unsigned i = 0; i < f->count; i++) pie_buffer_use_begin(&f->layers[i].import->use);
+		ret = pie_rpc_send(b, &r, &reply, &f->submitted);
+		if (!f->submitted || ret > 0) {
+			for (unsigned i = 0; i < f->count; i++)
+				f->layers[i].import->use = previous[i];
+			f->submitted = false;
+		}
+	}
+	if (!ret) {
+		uint64_t acknowledged = pie_now();
+		for (unsigned i = 0; i < f->count; i++) pie_buffer_use_ack(&f->layers[i].import->use, acknowledged);
+	} else if (ret < 0) {
+		pie_atomic_tested_forget(&o->tested);
+		weston_backend_set_deferred(&b->base);
+		b->needs_probe = true;
+		wl_event_source_timer_update(b->retry, 1);
+	} else {
+		o->scanout_blocked |= ret != GPUD_DISPLAY_EBUSY && ret != GPUD_DISPLAY_ESTALE && (f->direct || f->count > 1);
+		pie_pending_failed(o, ret);
+	}
+}
+
+static int
+pie_render_retry(void *data)
+{
+	struct pie_output *o = data;
+	if (o->active && !o->backend->shutting_down) pie_output_send(o->backend, o);
+	return 0;
+}
+
 static void
 pie_repaint_flush(struct weston_backend *backend)
 {
 	struct pie_backend *b = container_of(backend, struct pie_backend, base);
 	struct pie_output *o;
-	wl_list_for_each(o, &b->outputs, link) {
-		struct gpud_display_request r;
-		union pie_reply reply;
-		struct pie_frame *f = o->frames.pending;
-		if (!f || f->submitted) continue;
-		struct pie_buffer_use previous[GPUD_DISPLAY_MAX_PLANES];
-		int ret = f->tested ? 0 : pie_frame_test(o, f);
-		if (!ret && !pie_frame_encode(o, f, &r, false)) ret = GPUD_DISPLAY_EINVAL;
-		if (!ret) {
-			o->submitted_at = pie_now();
-			for (unsigned i = 0; i < f->count; i++) previous[i] = f->layers[i].import->use;
-			for (unsigned i = 0; i < f->count; i++) pie_buffer_use_begin(&f->layers[i].import->use);
-			ret = pie_rpc_send(b, &r, &reply, &f->submitted);
-			if (!f->submitted || ret > 0) {
-				for (unsigned i = 0; i < f->count; i++)
-					f->layers[i].import->use = previous[i];
-				f->submitted = false;
-			}
-		}
-		if (!ret) {
-			uint64_t acknowledged = pie_now();
-			for (unsigned i = 0; i < f->count; i++) pie_buffer_use_ack(&f->layers[i].import->use, acknowledged);
-		} else if (ret < 0) {
-			pie_atomic_tested_forget(&o->tested);
-			weston_backend_set_deferred(&b->base);
-			b->needs_probe = true;
-			wl_event_source_timer_update(b->retry, 1);
-		} else {
-			o->scanout_blocked |= ret != GPUD_DISPLAY_EBUSY && ret != GPUD_DISPLAY_ESTALE && (f->direct || f->count > 1);
-			pie_pending_failed(o, ret);
-		}
-	}
+	wl_list_for_each(o, &b->outputs, link)
+		pie_output_send(b, o);
 }
 
 static void
@@ -1441,16 +1538,26 @@ static IOSurfaceRef
 pie_slot_surface(struct pie_backend *b, struct pie_head *head, int width, int height)
 {
 	uint32_t plane_flags = head->primary.flags;
+	bool vulkan = pie_vulkan(b);
+	int64_t stride = (width * 4 + 63) & ~63;
 	const void *keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerRow,
-		kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceCacheMode, kIOSurfacePIEScanout };
-	int64_t numbers[] = { width, height, (width * 4 + 63) & ~63, 4, kIOSurfacePIEPixelFormatXRGB8888,
-		pie_slot_cached(plane_flags) ? kIOSurfaceCopybackCache : kIOSurfaceDefaultCache };
+		kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceCacheMode, kIOSurfaceAllocSize,
+		kIOSurfacePIEScanout };
+	int64_t numbers[] = { width, height, stride, 4, kIOSurfacePIEPixelFormatXRGB8888,
+		!vulkan && pie_slot_cached(plane_flags) ? kIOSurfaceCopybackCache : kIOSurfaceDefaultCache, 0 };
+	unsigned int count = ARRAY_LENGTH(numbers) - 1;
 	const void *values[ARRAY_LENGTH(keys)];
 	CFDictionaryRef properties;
 	IOSurfaceRef surface;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_LENGTH(numbers); i++) {
+	if (vulkan) {
+		uint64_t size = b->compositor->renderer->vulkan->iosurface_alloc_size(b->compositor,
+			DRM_FORMAT_XRGB8888, width, height, (uint32_t)stride);
+		if (!size || size > INT64_MAX) return NULL;
+		numbers[count++] = MAX((int64_t)size, stride * height);
+	}
+	for (i = 0; i < count; i++) {
 		values[i] = CFNumberCreate(NULL, kCFNumberSInt64Type, &numbers[i]);
 		if (!values[i]) {
 			while (i)
@@ -1458,10 +1565,11 @@ pie_slot_surface(struct pie_backend *b, struct pie_head *head, int width, int he
 			return NULL;
 		}
 	}
+	keys[i] = kIOSurfacePIEScanout;
 	values[i] = pie_slot_scanout(b->capabilities, plane_flags) ? kCFBooleanTrue : kCFBooleanFalse;
-	properties = CFDictionaryCreate(NULL, keys, values, ARRAY_LENGTH(keys),
+	properties = CFDictionaryCreate(NULL, keys, values, count + 1,
 		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	for (i = 0; i < ARRAY_LENGTH(numbers); i++)
+	for (i = 0; i < count; i++)
 		CFRelease(values[i]);
 	if (!properties)
 		return NULL;
@@ -1539,13 +1647,19 @@ pie_slot_create(struct pie_output *output, struct pie_slot *slot)
 	memset(address, 0, IOSurfaceGetAllocSize(slot->surface));
 	if (IOSurfaceUnlock(slot->surface, 0, NULL) != KERN_SUCCESS)
 		return -1;
-	if (pie_slot_cached(plane_flags))
-		weston_log_scope_printf(output->backend->log, "pie: %s: cached composite buffer %dx%d\n",
-			output->base.name, output->mode->base.width, output->mode->base.height);
-	slot->renderbuffer = output->backend->compositor->renderer->create_renderbuffer(
-		&output->base, pixel_format_get_info(DRM_FORMAT_XRGB8888),
-		address, IOSurfaceGetBytesPerRow(slot->surface), NULL, NULL);
-	if (!slot->renderbuffer) return -1;
+	struct weston_renderer *renderer = output->backend->compositor->renderer;
+	if (pie_vulkan(output->backend)) {
+		slot->renderbuffer = renderer->vulkan->create_renderbuffer_iosurface(&output->base,
+			(void *)slot->surface, NULL, NULL);
+	} else {
+		if (pie_slot_cached(plane_flags))
+			weston_log_scope_printf(output->backend->log, "pie: %s: cached composite buffer %dx%d\n",
+				output->base.name, output->mode->base.width, output->mode->base.height);
+		slot->renderbuffer = renderer->create_renderbuffer(
+			&output->base, pixel_format_get_info(DRM_FORMAT_XRGB8888),
+			address, IOSurfaceGetBytesPerRow(slot->surface), NULL, NULL);
+	}
+	if (!slot->renderbuffer) return -EIO;
 	slot->import = pie_import_create(output->backend, slot->surface, DRM_FORMAT_XRGB8888, NULL);
 	return slot->import ? 0 : -1;
 }
@@ -1585,7 +1699,9 @@ pie_slots_destroy(struct pie_output *output)
 {
 	for (unsigned i = 0; i < ARRAY_LENGTH(output->slots); i++)
 		pie_slot_destroy(output, &output->slots[i]);
-	if (output->renderer_ready)
+	if (output->renderer_ready && pie_vulkan(output->backend))
+		output->backend->compositor->renderer->vulkan->output_destroy(&output->base);
+	else if (output->renderer_ready)
 		output->backend->compositor->renderer->pixman->output_destroy(&output->base);
 	output->renderer_ready = false;
 }
@@ -1667,7 +1783,7 @@ pie_output_enable(struct weston_output *base)
 	};
 	const char *failed = "the renderer could not be set up";
 	int ret;
-	bool recoverable = false;
+	bool recoverable = false, renderer_failed = false;
 	pie_cancel_busy_wait(output);
 	base->enable_retry = false;
 	if (!output->head)
@@ -1681,15 +1797,27 @@ pie_output_enable(struct weston_output *base)
 	options.use_shadow = !pie_slot_cached(output->head->primary.flags);
 	options.fb_size.width = output->mode->base.width;
 	options.fb_size.height = output->mode->base.height;
-	ret = b->compositor->renderer->pixman->output_create(base, &options);
+	if (pie_vulkan(b)) {
+		const struct vulkan_renderer_surfaceless_options vulkan_options = {
+			.fb_size = options.fb_size,
+			.area = { 0, 0, options.fb_size.width, options.fb_size.height },
+		};
+		ret = b->compositor->renderer->vulkan->output_surfaceless_create(base, &vulkan_options);
+	} else {
+		ret = b->compositor->renderer->pixman->output_create(base, &options);
+	}
 	if (ret < 0) {
 		recoverable = ret == -ENOMEM;
+		renderer_failed = pie_vulkan(b);
 		goto fail;
 	}
 	output->renderer_ready = true;
 	failed = "its two output buffers could not be allocated";
-	if (pie_slot_create(output, &output->slots[0]) < 0 || pie_slot_create(output, &output->slots[1]) < 0) {
+	ret = pie_slot_create(output, &output->slots[0]);
+	if (!ret) ret = pie_slot_create(output, &output->slots[1]);
+	if (ret < 0) {
 		recoverable = true;
+		renderer_failed = ret == -EIO && pie_vulkan(b);
 		goto fail;
 	}
 	output->active = true;
@@ -1719,6 +1847,11 @@ fail:
 	output->active = false;
 	pie_slots_destroy(output);
 	pie_head_drop_reserve(output->head);
+	if (renderer_failed && (!recoverable || retry->tries >= PIE_VULKAN_ENABLE_TRIES)) {
+		pie_enable_retry_end(retry, pie_now());
+		pie_vulkan_failed(b, "the output buffers could not be imported", base->name);
+		return -1;
+	}
 	if (!recoverable || base->enabled || b->shutting_down) {
 		pie_enable_retry_end(retry, pie_now());
 		return -1;
@@ -1825,6 +1958,7 @@ pie_output_destroy(struct weston_output *base)
 	struct pie_output *output = container_of(base, struct pie_output, base);
 	pie_output_disable(base);
 	wl_event_source_remove(output->busy_timer);
+	wl_event_source_remove(output->render_timer);
 	weston_plane_release(&output->scanout_plane);
 	weston_output_release(base);
 	wl_list_remove(&output->link);
@@ -1841,7 +1975,11 @@ pie_output_create(struct weston_backend *backend, const char *name)
 	output->backend = b;
 	output->busy_timer = wl_event_loop_add_timer(
 		wl_display_get_event_loop(b->compositor->wl_display), pie_busy_retry, output);
-	if (!output->busy_timer) {
+	output->render_timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(b->compositor->wl_display), pie_render_retry, output);
+	if (!output->busy_timer || !output->render_timer) {
+		if (output->busy_timer) wl_event_source_remove(output->busy_timer);
+		if (output->render_timer) wl_event_source_remove(output->render_timer);
 		free(output);
 		return NULL;
 	}
@@ -2158,6 +2296,27 @@ pie_destroy(struct weston_backend *backend)
 	free(b);
 }
 
+static int
+pie_init_renderer(struct pie_backend *b, enum weston_renderer_type renderer, bool *vulkan_failed)
+{
+	if (renderer == WESTON_RENDERER_VULKAN && (b->capabilities & GPUD_DISPLAY_CAP_COPY)) {
+		weston_log("pie: the display copies frames; using pixman\n");
+		renderer = WESTON_RENDERER_PIXMAN;
+	}
+	if (renderer == WESTON_RENDERER_VULKAN) {
+		const struct pixel_format_info *format = pixel_format_get_info(DRM_FORMAT_XRGB8888);
+		const struct vulkan_renderer_display_options options = {
+			.formats = &format,
+			.formats_count = 1,
+		};
+		if (weston_compositor_init_renderer(b->compositor, WESTON_RENDERER_VULKAN, &options.base) == 0)
+			return 0;
+		*vulkan_failed = true;
+		weston_log("pie: the Vulkan renderer did not start; using pixman\n");
+	}
+	return weston_compositor_init_renderer(b->compositor, WESTON_RENDERER_PIXMAN, NULL);
+}
+
 WL_EXPORT int
 weston_backend_init(struct weston_compositor *compositor, struct weston_backend_config *config)
 {
@@ -2194,7 +2353,8 @@ weston_backend_init(struct weston_compositor *compositor, struct weston_backend_
 	b->retry = wl_event_loop_add_timer(loop, pie_retry, b);
 	b->enable_timer = wl_event_loop_add_timer(loop, pie_enable_retry_tick, b);
 	if (!b->source || !b->retry || !b->enable_timer || !b->log) goto fail;
-	if (weston_compositor_init_renderer(compositor, WESTON_RENDERER_PIXMAN, NULL) < 0 || pie_start(b) < 0) goto fail;
+	struct weston_pie_backend_config *pie_config = (struct weston_pie_backend_config *)config;
+	if (pie_start(b) < 0 || pie_init_renderer(b, pie_config->renderer, &pie_config->vulkan_failed) < 0) goto fail;
 	b->udev = udev_new();
 	if (!b->udev) goto fail;
 	compositor->launcher = weston_launcher_connect(compositor, "seat0", false);

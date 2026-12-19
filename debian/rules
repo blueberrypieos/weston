@@ -30,7 +30,7 @@ MESON_OPTIONS := -Dbackend-pie=true -Dbackend-default=pie -Dbackend-headless=tru
 	-Dbackend-drm=false -Dbackend-wayland=false -Dbackend-x11=false \
 	-Dbackend-rdp=false -Dbackend-vnc=false -Dbackend-pipewire=false \
 	-Ddeprecated-remoting=false -Ddeprecated-pipewire=false \
-	-Drenderer-gl=false -Drenderer-vulkan=false -Dxwayland=false -Dsystemd=false \
+	-Drenderer-gl=false -Drenderer-vulkan=true -Dxwayland=false -Dsystemd=false \
 	-Dshell-desktop=true -Dshell-ivi=false -Dshell-kiosk=true -Dshell-lua=false \
 	-Dcolor-management-lcms=false -Dimage-jpeg=false -Dimage-webp=false -Dcairo=true \
 	-Ddemo-clients=false -Dsimple-clients=shm,damage,vulkan -Dtools=debug,info,terminal \

@@ -58,6 +58,15 @@ struct pie_iosurface_format_modifier {
 
 struct pie_timeline;
 
+struct weston_buffer;
+
+struct pie_iosurface_renderer {
+	uint64_t (*gpu_submitted)(void *data);
+	void *gpu_timeline;
+	uint32_t max_dimension;
+	void *data;
+};
+
 struct pie_iosurface_hold;
 
 struct pie_iosurface_hold *
@@ -113,6 +122,27 @@ int
 pie_iosurface_setup(struct weston_compositor *ec,
 		      const struct pie_iosurface_format_modifier *pairs,
 		      unsigned int count);
+
+void
+pie_iosurface_set_renderer(const struct pie_iosurface_renderer *renderer);
+
+void
+pie_iosurface_gpu_completed(void);
+
+void
+pie_iosurface_renderer_destroyed(void);
+
+struct pie_iosurface_gpu_hold;
+
+struct pie_iosurface_gpu_hold *
+pie_iosurface_gpu_hold_new(void);
+
+void
+pie_iosurface_gpu_hold_free(struct pie_iosurface_gpu_hold *hold);
+
+bool
+pie_iosurface_gpu_hold_buffer(struct weston_buffer *buffer,
+			      struct pie_iosurface_gpu_hold **reserved);
 
 void
 pie_iosurface_shutdown(struct weston_compositor *compositor);

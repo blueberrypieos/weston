@@ -7,6 +7,9 @@ debian/build/obj/man/weston.1
 debian/build/obj/man/weston.ini.5
 debian/build/obj/clients/simple_vulkan_fragment_shader.spv.h
 debian/build/obj/clients/simple_vulkan_vertex_shader.spv.h
+debian/build/obj/libweston/renderer-vulkan/vulkan_fragment_shader.spv.h
+debian/build/obj/libweston/renderer-vulkan/vulkan_vertex_shader_surface.spv.h
+debian/build/obj/libweston/renderer-vulkan/vulkan_vertex_shader_texcoord.spv.h
 debian/build/obj/meson-private/libweston-16-protocols.pc
 debian/build/obj/meson-private/libweston-16.pc
 debian/build/obj/meson-private/weston.pc

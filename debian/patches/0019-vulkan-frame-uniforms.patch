@@ -1,0 +1,216 @@
+Description: Write paint node uniforms to per-frame buffers
+ Each draw reads the projection, texture matrix, colour and alpha
+ recorded for its own frame. Outputs repainted in the same cycle keep
+ their own values for a surface they both show. Remove the per-buffer
+ uniform buffers.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/libweston/renderer-vulkan/vulkan-renderer-internal.h
++++ b/libweston/renderer-vulkan/vulkan-renderer-internal.h
+@@ -28,6 +28,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-18: Record the uniform buffer offset alignment. */
+ 
+ #ifndef VULKAN_RENDERER_INTERNAL_H
+ #define VULKAN_RENDERER_INTERNAL_H
+@@ -167,6 +168,7 @@
+ 	VkDevice dev;
+ 
+ 	VkCommandPool cmd_pool;
++	VkDeviceSize uniform_alignment;
+ 
+ 	int drm_fd; /* drm device fd */
+ 	struct weston_drm_format_array supported_formats;
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -28,6 +28,7 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-18: Leave out GBM, DMA-BUF, sync_file and DRM device code on PIE. */
++/* Modified 2026-12-18: Write paint node uniforms to per-frame buffers. Drop the per-buffer uniform buffers. */
+ 
+ #include "config.h"
+ 
+@@ -233,14 +234,6 @@
+ 	VkSampler sampler_nearest;
+ 
+ 	VkDescriptorSet descriptor_set;
+-
+-	VkBuffer vs_ubo_buffer;
+-	VkDeviceMemory vs_ubo_memory;
+-	void *vs_ubo_map;
+-
+-	VkBuffer fs_ubo_buffer;
+-	VkDeviceMemory fs_ubo_memory;
+-	void *fs_ubo_map;
+ };
+ 
+ struct vulkan_surface_state {
+@@ -488,9 +481,6 @@
+ 	destroy_sampler(vr->dev, vb->sampler_nearest);
+ 	destroy_texture_image(vr, &vb->texture);
+ 
+-	destroy_buffer(vr->dev, vb->fs_ubo_buffer, vb->fs_ubo_memory);
+-	destroy_buffer(vr->dev, vb->vs_ubo_buffer, vb->vs_ubo_memory);
+-
+ 	pixman_region32_fini(&vb->texture_damage);
+ 
+ 	wl_list_remove(&vb->destroy_listener.link);
+@@ -877,20 +867,22 @@
+ 		      struct vulkan_renderer_frame *fr,
+ 		      VkDescriptorSetLayout *descriptor_set_layout,
+ 		      VkBuffer vs_ubo_buffer,
++		      VkDeviceSize vs_ubo_offset,
+ 		      VkBuffer fs_ubo_buffer,
++		      VkDeviceSize fs_ubo_offset,
+ 		      VkImageView image_view,
+ 		      VkSampler sampler,
+ 		      VkDescriptorSet *descriptor_set)
+ {
+ 	const VkDescriptorBufferInfo vs_ubo_info = {
+ 		.buffer = vs_ubo_buffer,
+-		.offset = 0,
++		.offset = vs_ubo_offset,
+ 		.range = sizeof(struct vs_ubo),
+ 	};
+ 
+ 	const VkDescriptorBufferInfo fs_ubo_info = {
+ 		.buffer = fs_ubo_buffer,
+-		.offset = 0,
++		.offset = fs_ubo_offset,
+ 		.range = sizeof(struct fs_ubo),
+ 	};
+ 
+@@ -1071,7 +1063,8 @@
+ 	new_vbuf->size = buffer_size;
+ 
+ 	create_buffer(vr, new_vbuf->size,
+-		      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
++		      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
++		      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+ 		      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+ 		      &new_vbuf->buffer, &new_vbuf->memory);
+ 
+@@ -1114,6 +1107,21 @@
+ 	get_vertex_buffer(vr, fr, total_size);
+ }
+ 
++static VkDeviceSize
++frame_write_uniforms(struct vulkan_renderer *vr, struct vulkan_renderer_frame *fr,
++		     const void *data, size_t size, VkBuffer *buffer)
++{
++	VkDeviceSize align = vr->uniform_alignment;
++	struct vulkan_renderer_frame_vbuf *vbuf = get_vertex_buffer(vr, fr, size + align);
++	VkDeviceSize offset = (vbuf->offset + align - 1) & ~(align - 1);
++
++	memcpy((char *)vbuf->map + offset, data, size);
++	vbuf->offset = offset + size;
++	*buffer = vbuf->buffer;
++
++	return offset;
++}
++
+ static int
+ vulkan_renderer_create_surface(struct weston_surface *surface)
+ {
+@@ -1661,15 +1669,6 @@
+ 
+ 	vkCmdBindVertexBuffers(cmd_buffer, 0, 1, &vbuf->buffer, &vbuf->offset);
+ 
+-	memcpy(vb->vs_ubo_map + offsetof(struct vs_ubo, proj),
+-	       pconf->projection.M.colmaj, sizeof(pconf->projection.M.colmaj));
+-	memcpy(vb->vs_ubo_map + offsetof(struct vs_ubo, surface_to_buffer),
+-	       pconf->surface_to_buffer.M.colmaj, sizeof(pconf->surface_to_buffer.M.colmaj));
+-	memcpy(vb->fs_ubo_map + offsetof(struct fs_ubo, unicolor),
+-	       pconf->unicolor, sizeof(pconf->unicolor));
+-	memcpy(vb->fs_ubo_map + offsetof(struct fs_ubo, paint_node_alpha),
+-	       &pconf->paint_node_alpha, sizeof(pconf->paint_node_alpha));
+-
+ 	vkCmdBindDescriptorSets(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+ 				pipeline->pipeline_layout, 0, 1, &vb->descriptor_set, 0, NULL);
+ 
+@@ -1800,6 +1799,20 @@
+ 
+ 	VkSampler sampler;
+ 	VkImageView image_view;
++	struct vs_ubo vs_ubo;
++	struct fs_ubo fs_ubo = { .paint_node_alpha = pconf.paint_node_alpha };
++	VkBuffer vs_ubo_buffer, fs_ubo_buffer;
++	VkDeviceSize vs_ubo_offset, fs_ubo_offset;
++
++	memcpy(vs_ubo.proj, pconf.projection.M.colmaj, sizeof(vs_ubo.proj));
++	memcpy(vs_ubo.surface_to_buffer, pconf.surface_to_buffer.M.colmaj,
++	       sizeof(vs_ubo.surface_to_buffer));
++	memcpy(fs_ubo.unicolor, pconf.unicolor, sizeof(fs_ubo.unicolor));
++	vs_ubo_offset = frame_write_uniforms(vr, fr, &vs_ubo, sizeof(vs_ubo),
++					     &vs_ubo_buffer);
++	fs_ubo_offset = frame_write_uniforms(vr, fr, &fs_ubo, sizeof(fs_ubo),
++					     &fs_ubo_buffer);
++
+ 	if (vb->texture.image_view) {
+ 		image_view = vb->texture.image_view;
+ 		sampler = pnode->needs_filtering ? vb->sampler_linear : vb->sampler_nearest;
+@@ -1808,7 +1821,8 @@
+ 		sampler = vr->dummy.sampler;
+ 	}
+ 	create_descriptor_set(vr, fr, &pipeline->descriptor_set_layout,
+-			      vb->vs_ubo_buffer, vb->fs_ubo_buffer,
++			      vs_ubo_buffer, vs_ubo_offset,
++			      fs_ubo_buffer, fs_ubo_offset,
+ 			      image_view, sampler,
+ 			      &vb->descriptor_set);
+ 
+@@ -2090,7 +2104,7 @@
+ 	assert(pipeline);
+ 
+ 	create_descriptor_set(vr, fr, &pipeline->descriptor_set_layout,
+-			      border->vs_ubo_buffer, border->fs_ubo_buffer,
++			      border->vs_ubo_buffer, 0, border->fs_ubo_buffer, 0,
+ 			      border->texture.image_view, border->sampler,
+ 			      &border->descriptor_set);
+ 
+@@ -3026,8 +3040,6 @@
+ 		create_texture_sampler(vr, &vb->sampler_nearest, VK_FILTER_NEAREST);
+ 		create_texture_sampler(vr, &vb->sampler_linear, VK_FILTER_LINEAR);
+ 	}
+-	create_vs_ubo_buffer(vr, &vb->vs_ubo_buffer, &vb->vs_ubo_memory, &vb->vs_ubo_map);
+-	create_fs_ubo_buffer(vr, &vb->fs_ubo_buffer, &vb->fs_ubo_memory, &vb->fs_ubo_map);
+ }
+ 
+ static void
+@@ -3063,9 +3075,6 @@
+ 
+ 	vs->buffer = vb;
+ 
+-	create_vs_ubo_buffer(vr, &vb->vs_ubo_buffer, &vb->vs_ubo_memory, &vb->vs_ubo_map);
+-	create_fs_ubo_buffer(vr, &vb->fs_ubo_buffer, &vb->fs_ubo_memory, &vb->fs_ubo_map);
+-
+ 	return vb;
+ }
+ 
+@@ -4040,9 +4049,6 @@
+ 	assert(vb->num_textures == 0);
+ 	vb->num_textures = 1;
+ 
+-	create_vs_ubo_buffer(vr, &vb->vs_ubo_buffer, &vb->vs_ubo_memory, &vb->vs_ubo_map);
+-	create_fs_ubo_buffer(vr, &vb->fs_ubo_buffer, &vb->fs_ubo_memory, &vb->fs_ubo_map);
+-
+ 	linux_dmabuf_buffer_set_user_data(dmabuf, vb,
+ 		vulkan_renderer_destroy_dmabuf);
+ 
+@@ -4524,6 +4530,11 @@
+ 	}
+ #endif
+ 
++	VkPhysicalDeviceProperties phys_dev_props;
++	vkGetPhysicalDeviceProperties(vr->phys_dev, &phys_dev_props);
++	vr->uniform_alignment =
++		MAX(phys_dev_props.limits.minUniformBufferOffsetAlignment, 4);
++
+ 	vkGetDeviceQueue(vr->dev, vr->queue_family, 0, &vr->queue);
+ 
+ 	const VkCommandPoolCreateInfo cmd_pool_create_info = {

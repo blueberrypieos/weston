@@ -4,9 +4,13 @@
 # Usage: pie-weston [WESTON-OPTION...]
 # XDG_RUNTIME_DIR and SEATD_SOCK come from pie-login.
 # PIE_WESTON_LOG selects the log file.
+# After two Vulkan renderer failures within a minute, Weston starts with
+# --renderer=pixman until the next boot. Weston appends the failures to
+# $HOME/.local/state/pie-weston/vulkan-failures-BOOT.
 
 set -eu
 umask 077
+unset PIE_WESTON_VULKAN_RECORD PIE_WESTON_BOOT
 owner=$(id -u)
 if [ "$owner" = 0 ]; then
 	if [ "$PPID" = 1 ]; then
@@ -38,5 +42,85 @@ while { [ -e /System/Library/LaunchDaemons/com.blueberrypieos.weston.plist ] ||
 done
 export LIBSEAT_BACKEND=seatd
 log=${PIE_WESTON_LOG:-$XDG_RUNTIME_DIR/pie-weston.log}
-exec /usr/bin/weston --backend=pie --renderer=pixman \
+private_dir() {
+	[ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -f %u "$1")" = "$owner" ] &&
+		[ $((0$(stat -f %Lp "$1") & 022)) = 0 ]
+}
+private_file() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -f %u "$1")" = "$owner" ] &&
+		[ "$(stat -f %Lp "$1")" = 600 ] && [ "$(stat -f %l "$1")" = 1 ]
+}
+state=
+case "${HOME:-}" in
+	/*)
+		if private_dir "$HOME"; then
+			state=$HOME
+			for name in .local state pie-weston; do
+				state=$state/$name
+				[ -e "$state" ] || [ -L "$state" ] || mkdir "$state" 2>/dev/null || :
+				if ! private_dir "$state"; then
+					state=
+					break
+				fi
+			done
+			if [ -n "$state" ]; then
+				chmod 700 "$state" 2>/dev/null || state=
+			fi
+		fi
+		;;
+esac
+hex='[0-9A-Fa-f]'
+uuid=$hex$hex$hex$hex$hex$hex$hex$hex-$hex$hex$hex$hex-$hex$hex$hex$hex-$hex$hex$hex$hex
+uuid=$uuid-$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex
+boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null || :)
+case "$boot" in
+	$uuid) ;;
+	*) boot= ;;
+esac
+if [ -n "$state" ] && [ -n "$boot" ]; then
+	record=$state/vulkan-failures-$boot
+	fallback=$state/pixman
+	for file in "$state"/vulkan-failures "$state"/vulkan-failures-$uuid; do
+		if [ "$file" != "$record" ] && { [ -e "$file" ] || [ -L "$file" ]; }; then
+			rm -f "$file" 2>/dev/null || state=
+		fi
+	done
+	for file in "$record" "$fallback"; do
+		if [ -e "$file" ] || [ -L "$file" ]; then
+			private_file "$file" || rm -f "$file" 2>/dev/null || state=
+		fi
+	done
+fi
+if [ -n "$state" ] && [ -n "$boot" ]; then
+	now=$(date +%s)
+	reason=
+	if [ -f "$fallback" ] && [ "$(cut -d ' ' -f 1 "$fallback")" = "$boot" ]; then
+		reason=$(cut -d ' ' -f 2- "$fallback")
+		echo "pie-weston: using pixman until the next boot: $reason" >&2
+	elif [ -f "$record" ]; then
+		recent=$(awk -v boot="$boot" -v now="$now" '$1 == boot && $2 <= now && now - $2 < 60' "$record")
+		if [ "$(printf '%s\n' "$recent" | grep -c .)" -ge 2 ]; then
+			reason=$(printf '%s\n' "$recent" | tail -n 1 | cut -d ' ' -f 3-)
+			printf '%s %s\n' "$boot" "$reason" > "$fallback"
+			echo "pie-weston: starting pixman after 2 Vulkan failures within a minute: $reason" >&2
+		fi
+	fi
+	if [ -n "$reason" ]; then
+		options=1
+		for arg do
+			shift
+			if [ -n "$options" ] && [ "$arg" = -- ]; then
+				set -- "$@" --renderer=pixman
+				options=
+			fi
+			set -- "$@" "$arg"
+		done
+		if [ -n "$options" ]; then
+			set -- "$@" --renderer=pixman
+		fi
+	else
+		export PIE_WESTON_VULKAN_RECORD="$record" PIE_WESTON_BOOT="$boot"
+	fi
+fi
+exec /usr/bin/weston --backend=pie \
 	--socket=wayland-0 --logger-scopes=log,pie --log="$log" "$@"

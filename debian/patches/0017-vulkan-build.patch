@@ -1,0 +1,58 @@
+Description: Build the Vulkan renderer on PIE
+ Link the renderer module with IOSurface and CoreFoundation.
+ Name the module with the plugin suffix.
+ Use only the Vulkan headers for libweston.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -1,4 +1,5 @@
+ # Modified 2026-12-15: Build the gamepad server bindings.
++# Modified 2026-12-18: Use the Vulkan headers only for libweston on PIE.
+ deps_libweston = [
+ 	dep_wayland_server,
+ 	dep_pixman,
+@@ -8,8 +9,12 @@
+ 	dep_xkbcommon,
+ 	dep_matrix_c,
+ 	dep_egl,
+-	dep_vulkan,
+ ]
++if is_darwin
++	deps_libweston += dep_vulkan.partial_dependency(compile_args: true)
++else
++	deps_libweston += dep_vulkan
++endif
+ srcs_libweston = [
+ 	git_version_h,
+ 	'alpha-modifier.c',
+--- a/libweston/renderer-vulkan/meson.build
++++ b/libweston/renderer-vulkan/meson.build
+@@ -1,3 +1,4 @@
++# Modified 2026-12-18: Link IOSurface and CoreFoundation on PIE. Name the module with the plugin suffix.
+ if not get_option('renderer-vulkan')
+ 	subdir_done()
+ endif
+@@ -38,6 +39,12 @@
+ 	dep_libdrm_headers,
+ 	dep_vertex_clipping
+ ]
++if is_darwin
++	deps_renderer_vulkan += [
++		dependency('IOSurface'),
++		declare_dependency(link_args: [ '-framework', 'CoreFoundation' ]),
++	]
++endif
+ 
+ foreach name : [ 'vulkan' ]
+ 	d = dependency(name, required: false)
+@@ -53,6 +60,7 @@
+ 	include_directories: common_inc,
+ 	dependencies: deps_renderer_vulkan,
+ 	name_prefix: '',
++	name_suffix: plugin_suffix,
+ 	install: true,
+ 	install_dir: dir_module_libweston
+ )

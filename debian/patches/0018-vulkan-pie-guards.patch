@@ -1,0 +1,244 @@
+Description: Guard the Vulkan renderer's Linux buffer and fence code for PIE
+ Compile GBM allocation, DMA-BUF import and feedback, sync_file fences
+ and the DRM device node when HAVE_PIE_IOSURFACE is unset.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-18
+---
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -27,6 +27,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-18: Leave out GBM, DMA-BUF, sync_file and DRM device code on PIE. */
+ 
+ #include "config.h"
+ 
+@@ -36,12 +37,16 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#ifndef HAVE_PIE_IOSURFACE
+ #include <sys/sysmacros.h>
++#endif
+ #include <unistd.h>
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ #include <gbm.h>
+ 
+ #include "linux-sync-file.h"
++#endif
+ 
+ #include <vulkan/vulkan.h>
+ #include "vulkan-renderer.h"
+@@ -61,7 +66,9 @@
+ #include "shared/xalloc.h"
+ #include "libweston/weston-log.h"
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ #include <xf86drm.h> /* Physical device drm */
++#endif
+ 
+ enum vulkan_debug_mode {
+ 	DEBUG_MODE_NONE = 0,
+@@ -264,6 +271,7 @@
+ 	float paint_node_alpha;
+ };
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ struct dmabuf_allocator {
+ 	struct gbm_device *gbm_device;
+ };
+@@ -273,6 +281,7 @@
+ 	struct dmabuf_allocator *allocator;
+ 	struct gbm_bo *bo;
+ };
++#endif
+ 
+ struct dmabuf_format {
+ 	uint32_t format;
+@@ -712,6 +721,7 @@
+ 	free(vo);
+ }
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ static void
+ vulkan_renderer_dmabuf_destroy(struct linux_dmabuf_memory *dmabuf)
+ {
+@@ -783,6 +793,7 @@
+ 
+ 	return dmabuf;
+ }
++#endif
+ 
+ static void
+ create_descriptor_pool(struct vulkan_renderer *vr, VkDescriptorPool *descriptor_pool,
+@@ -1681,8 +1692,10 @@
+ {
+ 	struct weston_surface *surface = vs->surface;
+ 	struct weston_buffer *buffer = vs->buffer_ref.buffer;
++#ifndef HAVE_PIE_IOSURFACE
+ 	int acquire_fence_fd;
+ 	VkResult result;
++#endif
+ 
+ 	if (!buffer)
+ 		return 0;
+@@ -1690,6 +1703,9 @@
+ 	if (surface->acquire_fence_fd < 0)
+ 		return 0;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	return -1;
++#else
+ 	/* We should only get a fence for non-SHM buffers, since surface
+ 	 * commit would have failed otherwise. */
+ 	assert(buffer->type != WESTON_BUFFER_SHM);
+@@ -1741,6 +1757,7 @@
+ 	wl_list_insert(&fr->acquire_fence_list, &acquire_fence->link);
+ 
+ 	return 0;
++#endif
+ }
+ 
+ static void
+@@ -1943,6 +1960,7 @@
+ 	return dup(vo->render_fence_fd);
+ }
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ static void
+ vulkan_renderer_allocator_destroy(struct dmabuf_allocator *allocator)
+ {
+@@ -2041,6 +2059,7 @@
+ 		fd_update(&buffer_release->fence_fd, fence_fd);
+ 	}
+ }
++#endif
+ 
+ static void
+ draw_output_border_texture(struct vulkan_renderer *vr,
+@@ -2638,6 +2657,7 @@
+ 		} else if (result != VK_SUCCESS) {
+ 			abort();
+ 		}
++#ifndef HAVE_PIE_IOSURFACE
+ 	} else if (vr->semaphore_import_export) {
+ 		assert(vulkan_device_has(vr, EXTENSION_KHR_EXTERNAL_SEMAPHORE_FD));
+ 
+@@ -2651,12 +2671,15 @@
+ 		check_vk_success(result, "vkGetSemaphoreFdKHR");
+ 
+ 		fd_update(&vo->render_fence_fd, fd);
++#endif
+ 	}
+ 
+ 	rb->border_status = BORDER_STATUS_CLEAN;
+ 	vo->border_status = BORDER_STATUS_CLEAN;
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ 	update_buffer_release_fences(compositor, output);
++#endif
+ 
+ 	pixman_region32_clear(&rb->damage);
+ 
+@@ -3297,6 +3320,7 @@
+ 	return ret;
+ }
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ static int
+ import_dmabuf(struct vulkan_renderer *vr,
+ 	      VkImage image,
+@@ -3445,6 +3469,7 @@
+ 	result = vkCreateImage(vr->dev, &image_info, NULL, image);
+ 	check_vk_success(result, "vkCreateImage");
+ }
++#endif
+ 
+ static int
+ vulkan_renderer_output_window_create_swapchain(struct weston_output *output,
+@@ -3755,7 +3780,9 @@
+ 
+ 	vkDestroyInstance(vr->inst, NULL);
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ 	vulkan_renderer_allocator_destroy(vr->allocator);
++#endif
+ 
+ 	if (vr->drm_fd > 0)
+ 		close(vr->drm_fd);
+@@ -3924,6 +3951,7 @@
+ 	return (weston_renderbuffer_t) renderbuffer;
+ }
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ static weston_renderbuffer_t
+ vulkan_renderer_create_renderbuffer_dmabuf(struct weston_output *output,
+ 					   struct linux_dmabuf_memory *dmabuf,
+@@ -4127,6 +4155,7 @@
+ 	drmFreeDevice(&device);
+ 	return drm_fd;
+ }
++#endif
+ 
+ static int
+ populate_supported_shm_formats(struct weston_compositor *ec)
+@@ -4382,7 +4411,11 @@
+ 	if (!importable_semaphore)
+ 		weston_log("VkSemaphore is not importable\n");
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	vr->semaphore_import_export = false;
++#else
+ 	vr->semaphore_import_export = exportable_semaphore && importable_semaphore;
++#endif
+ 
+ 	vulkan_renderer_setup_device_extensions(vr);
+ 
+@@ -4447,13 +4480,16 @@
+ 	populate_supported_shm_formats(ec);
+ 
+ 	vr->drm_fd = -1;
++#ifndef HAVE_PIE_IOSURFACE
+ 	if (vulkan_device_has(vr, EXTENSION_EXT_PHYSICAL_DEVICE_DRM))
+ 		vr->drm_fd = open_drm_device_node(vr);
++#endif
+ 
+ 	ec->capabilities |= WESTON_CAP_ROTATION_ANY;
+ 	ec->capabilities |= WESTON_CAP_CAPTURE_YFLIP;
+ 	ec->capabilities |= WESTON_CAP_VIEW_CLIP_MASK;
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ 	if (vr->semaphore_import_export)
+ 		ec->capabilities |= WESTON_CAP_EXPLICIT_SYNC;
+ 
+@@ -4486,6 +4522,7 @@
+ 				abort();
+ 		}
+ 	}
++#endif
+ 
+ 	vkGetDeviceQueue(vr->dev, vr->queue_family, 0, &vr->queue);
+ 
+--- a/libweston/renderer-vulkan/vulkan-pixel-format.c
++++ b/libweston/renderer-vulkan/vulkan-pixel-format.c
+@@ -24,6 +24,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-18: Leave out the DRM device header on PIE. */
+ 
+ #include "config.h"
+ 
+@@ -34,7 +35,9 @@
+ #include "shared/xalloc.h"
+ #include "vulkan-renderer-internal.h"
+ 
++#ifndef HAVE_PIE_IOSURFACE
+ #include <xf86drm.h>
++#endif
+ #include <drm_fourcc.h>
+ 
+ static const VkImageUsageFlags image_tex_usage =
