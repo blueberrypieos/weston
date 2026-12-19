@@ -1,4 +1,4 @@
-weston (16.0.1+ds1-4) blueberry-pie-os; urgency=medium
+weston (16.0.1+ds2-1) blueberry-pie-os; urgency=medium
 
   * Build the Vulkan renderer. Guard its GBM, DMA-BUF, sync_file and DRM
     device code for PIE.
