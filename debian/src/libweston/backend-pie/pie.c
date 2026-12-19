@@ -55,6 +55,7 @@
 
 #define PIE_RPC_TIMEOUT 1000
 #define PIE_RETRY_MS 1000
+#define PIE_DEVICE_LOST_WAIT_NS 2000000000ULL
 #define PIE_RESOURCE_PLANES (GPUD_DISPLAY_MAX_OUTPUTS * GPUD_DISPLAY_MAX_PLANES)
 #define PIE_QUEUED_EVENTS 128
 
@@ -805,6 +806,76 @@ pie_handle_event(struct pie_backend *b, const struct gpud_display_event *e)
 }
 
 static void
+pie_exit_for_login(struct pie_backend *b, const char *reason)
+{
+	if (b->shutting_down) return;
+	b->shutting_down = true;
+	weston_log("pie: %s; Weston exits with status %d for a new login session\n", reason, EXIT_FAILURE);
+	weston_pie_set_gpu_exit_handler(NULL);
+	weston_compositor_exit_with_code(b->compositor, EXIT_FAILURE);
+}
+
+static bool
+pie_wait_session_death(struct pie_backend *b, uint64_t wait_ns)
+{
+	mach_port_type_t type;
+	if (!MACH_PORT_VALID(b->session_port) ||
+	    mach_port_type(mach_task_self(), b->session_port, &type) != KERN_SUCCESS)
+		return false;
+	bool dead = type & MACH_PORT_TYPE_DEAD_NAME;
+	uint64_t deadline = pie_now() + wait_ns;
+	for (unsigned count = 0; count < PIE_QUEUED_EVENTS; count++) {
+		if (b->event_count == PIE_QUEUED_EVENTS) return false;
+		mach_msg_timeout_t timeout = 0;
+		if (!dead) {
+			uint64_t now = pie_now();
+			if (now >= deadline) return false;
+			timeout = (mach_msg_timeout_t)((deadline - now + 999999) / 1000000);
+		}
+		struct { struct gpud_display_event event; mach_msg_max_trailer_t trailer; } message = {0};
+		mach_msg_header_t *h = &message.event.header;
+		kern_return_t kr = mach_msg(h, CLIENT_DEATH_RECEIVE, 0, sizeof(message),
+			b->events, timeout, MACH_PORT_NULL);
+		if (kr) {
+			if ((kr & ~MACH_MSG_MASK) == MACH_RCV_BODY_ERROR) mach_msg_destroy(h);
+			return dead && kr == MACH_RCV_TIMED_OUT;
+		}
+		int death = client_death_notice(h, sizeof(message), b->session_port);
+		if (death == 1) {
+			dead = true;
+			b->dead = true;
+		}
+		if (!death) pie_queue_event(b, h);
+		mach_msg_destroy(h);
+		if (death < 0) return false;
+	}
+	return false;
+}
+
+static bool
+pie_exit_if_service_stopped(struct pie_backend *b, bool *restored, uint64_t wait_ns)
+{
+	bool dead = pie_vulkan(b) && pie_wait_session_death(b, wait_ns);
+	bool revoked = pie_display_revoked_queued(b->queued, PIE_QUEUED_EVENTS, b->first_event,
+		b->event_count, b->session, restored);
+	if (revoked || !dead) return false;
+	pie_exit_for_login(b, "the display service stopped and the Vulkan renderer lost its GPU session");
+	return true;
+}
+
+static bool
+pie_device_lost(struct weston_backend *backend)
+{
+	bool restored = false;
+	if (!backend || backend->backend_type != WESTON_BACKEND_PIE) return false;
+	struct pie_backend *b = container_of(backend, struct pie_backend, base);
+	if (!b->owned) return false;
+	bool stopped = pie_exit_if_service_stopped(b, &restored, PIE_DEVICE_LOST_WAIT_NS);
+	if (b->event_count || b->dead) pie_display_check_events(b->source, &b->event_check_registered);
+	return stopped;
+}
+
+static void
 pie_session_lost(struct pie_backend *b)
 {
 	bool restored = false;
@@ -816,9 +887,8 @@ pie_session_lost(struct pie_backend *b)
 		weston_backend_set_deferred(&b->base);
 		return;
 	}
-	pie_display_revoked_queued(b->queued, PIE_QUEUED_EVENTS, b->first_event, b->event_count,
-		b->session, &restored);
 	weston_log("pie: %s; waiting for the display service\n", reason);
+	pie_exit_if_service_stopped(b, &restored, 0);
 	pie_lost(b, restored);
 }
 
@@ -902,11 +972,15 @@ pie_retry(void *data)
 			weston_backend_set_deferred(&b->base);
 		}
 	if (b->dead) pie_session_lost(b);
+	if (b->shutting_down) return 0;
 	if (b->needs_probe) {
 		if (!b->owned && pie_connect(b)) return 0;
 		if (pie_enumerate(b) || b->needs_probe) return 0;
 	}
-	if (pie_acquire(b) || b->needs_probe) return 0;
+	int acquired = pie_acquire(b);
+	if (acquired == GPUD_DISPLAY_EACCES)
+		pie_exit_for_login(b, "the display service refused the display to this session");
+	if (acquired || b->needs_probe) return 0;
 	for (unsigned i = 0; i < b->count; i++)
 		pie_try_disable(b, b->heads[i]);
 	if (b->dead || b->needs_probe) return 0;
@@ -2355,6 +2429,7 @@ weston_backend_init(struct weston_compositor *compositor, struct weston_backend_
 	if (!b->source || !b->retry || !b->enable_timer || !b->log) goto fail;
 	struct weston_pie_backend_config *pie_config = (struct weston_pie_backend_config *)config;
 	if (pie_start(b) < 0 || pie_init_renderer(b, pie_config->renderer, &pie_config->vulkan_failed) < 0) goto fail;
+	if (pie_vulkan(b)) compositor->renderer->handle_device_lost = pie_device_lost;
 	b->udev = udev_new();
 	if (!b->udev) goto fail;
 	compositor->launcher = weston_launcher_connect(compositor, "seat0", false);

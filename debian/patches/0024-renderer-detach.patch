@@ -1,25 +1,28 @@
-Description: Drop the renderer's buffer when a surface detaches it
+Description: Handle buffer detach and device loss in the renderer
  A commit that attaches no buffer unmaps the surface, and the surface has
  no paint node to attach through. Add a renderer hook that the commit
  calls. The Vulkan renderer hands an IOSurface buffer to the GPU hold,
  so the client gets it back once the GPU completes the frames that read
  it, trims idle IOSurface copies over their memory budget, and drops its
  SHM texture. A detached surface stops waiting for memory.
+ Let the backend handle device loss before the Vulkan renderer reports
+ a failure. On PIE the display service can stop during a repaint.
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-18
+Last-Update: 2026-12-19
 ---
 --- a/libweston/libweston-internal.h
 +++ b/libweston/libweston-internal.h
-@@ -26,6 +26,7 @@
+@@ -26,6 +26,8 @@
   */
  /* Modified 2026-12-14: Declare repaint timing, animation cleanup and PIE button dispatch. */
  /* Modified 2026-12-17: Declare PIE gamepad focus and seat hooks. */
 +/* Modified 2026-12-18: Let renderers drop their buffer when a surface detaches it. */
++/* Modified 2026-12-19: Let the backend handle renderer device loss. */
  
  #ifndef LIBWESTON_INTERNAL_H
  #define LIBWESTON_INTERNAL_H
-@@ -99,6 +100,10 @@
+@@ -99,6 +101,11 @@
  
  	void (*flush_damage)(struct weston_paint_node *pnode);
  	void (*attach)(struct weston_paint_node *pnode);
@@ -27,20 +30,32 @@ Last-Update: 2026-12-18
 +	/** Drops the renderer's reference to a surface's buffer after a
 +	 * commit attaches no buffer. May be NULL. */
 +	void (*detach)(struct weston_surface *surface);
++	bool (*handle_device_lost)(struct weston_backend *backend);
  	void (*destroy)(struct weston_compositor *ec);
  
  	/** See weston_surface_copy_content() */
 --- a/libweston/renderer-vulkan/vulkan-renderer.c
 +++ b/libweston/renderer-vulkan/vulkan-renderer.c
-@@ -40,6 +40,7 @@
+@@ -40,6 +40,8 @@
   * retry surfaces that wait for memory, destroy cached IOSurface states with the renderer, refuse
   * client buffers and regions the device cannot draw, allocate client state fallibly, report
   * Vulkan errors from client-driven paths and stop on device loss. */
 +/* Modified 2026-12-18: Drop the buffer of a surface that detaches it. */
++/* Modified 2026-12-19: Ask the backend about device loss before reporting a Vulkan failure. */
  
  #include "config.h"
  
-@@ -4755,6 +4756,34 @@
+@@ -544,6 +546,9 @@
+ 		weston_log("Vulkan renderer did not start: %s, VkResult %d\n", what, result);
+ 		return;
+ 	}
++	if (result == VK_ERROR_DEVICE_LOST && vr->base.handle_device_lost &&
++	    vr->base.handle_device_lost(vr->compositor->primary_backend))
++		return;
+ 	weston_log("Vulkan renderer failed: %s, VkResult %d; Weston exits with status %d\n",
+ 		   what, result, VULKAN_RENDERER_EXIT_FAILED);
+ 	weston_compositor_exit_with_code(vr->compositor, VULKAN_RENDERER_EXIT_FAILED);
+@@ -4755,6 +4760,34 @@
  #endif
  
  static void
@@ -75,7 +90,7 @@ Last-Update: 2026-12-18
  vulkan_renderer_attach(struct weston_paint_node *pnode)
  {
  	struct weston_surface *es = pnode->surface;
-@@ -6475,6 +6504,7 @@
+@@ -6475,6 +6508,7 @@
  	vr->base.destroy_renderbuffer = vulkan_renderer_destroy_renderbuffer;
  	vr->base.flush_damage = vulkan_renderer_flush_damage;
  	vr->base.attach = vulkan_renderer_attach;

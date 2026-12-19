@@ -1,3 +1,13 @@
+weston (16.0.1+ds2-2) blueberry-pie-os; urgency=medium
+
+  * Exit with status 1 when the display service refuses the display, so
+    that pie-login starts a new session. A restarted pie-gpud refuses the
+    old session. With the Vulkan renderer, also exit when the display
+    service stops, since the GPU session ends with it. These exits are
+    not recorded as Vulkan failures.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 00:00:00 +0000
+
 weston (16.0.1+ds2-1) blueberry-pie-os; urgency=medium
 
   * Build the Vulkan renderer. Guard its GBM, DMA-BUF, sync_file and DRM
