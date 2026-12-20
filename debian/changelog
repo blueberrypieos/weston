@@ -1,3 +1,19 @@
+weston (16.0.1+ds2-3) blueberry-pie-os; urgency=medium
+
+  * Require IOSurface framework 3. Drop buffers whose acquire point
+    failed. Keep the previous content, discard presentation feedback,
+    finish frame callbacks and signal releases in order. Keep the scale
+    and viewport of the shown buffer until a later buffer applies.
+    Check commits without a buffer against the last committed buffer,
+    skip the scale check on a detach, and accept an unset viewport
+    source after the viewport is destroyed.
+  * End display holds on failed release points. Discard failed frames
+    and repaint the output.
+  * Fail Vulkan render points on submission failure or device loss.
+    Retry failed IOSurface copies. Retire buffers after failed GPU work.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 20 Dec 2026 00:00:00 +0000
+
 weston (16.0.1+ds2-2) blueberry-pie-os; urgency=medium
 
   * Exit with status 1 when the display service refuses the display, so

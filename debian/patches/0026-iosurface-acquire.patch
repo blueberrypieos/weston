@@ -1,0 +1,302 @@
+Description: Retire IOSurface commits whose acquire failed
+ Keep the current buffer and its presentation feedback. Discard feedback
+ for the failed commit and finish its frame callbacks. Apply subsurface
+ positions and stacking. Carry offsets, size, regions and the tearing
+ hint over to the next applied commit. Keep the buffer scale, transform
+ and viewport of the current buffer until a later attachment applies.
+ Defer geometry in commit order when a subsurface attachment is cancelled.
+ Check scale and viewport changes against the last committed buffer
+ unless the commit attaches or detaches a buffer.
+ Accept an unset viewport source after viewport destruction.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-20
+---
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -27,6 +27,9 @@
+ /* Modified 2026-12-14: Declare IOSurface, subsurface commit, display and input state. */
+ /* Modified 2026-12-17: Declare IOSurface queue, subsurface commit, display and input state. */
+ /* Modified 2026-12-18: Report the type of the renderer in use. */
++/* Modified 2026-12-20: Track failed IOSurface acquires and dropped attachments. */
++/* Modified 2026-12-20: Store the offset of dropped attachments. */
++/* Modified 2026-12-20: Track the last committed buffer size and deferred buffer geometry. */
+ 
+ #ifndef _WAYLAND_SYSTEM_COMPOSITOR_H_
+ #define _WAYLAND_SYSTEM_COMPOSITOR_H_
+@@ -2013,6 +2016,7 @@
+ 	bool fifo_barrier;
+ 	bool fifo_wait;
+ 	bool iosurface_queued;
++	bool iosurface_acquire_failed;
+ 
+ 	/* commit_timing_v1 */
+ 	struct weston_commit_timing_target update_time;
+@@ -2183,6 +2187,8 @@
+ 
+ 	struct wl_list transaction_updates;
+ 	unsigned int transaction_count;
++	bool iosurface_drop_logged;
++	uint8_t iosurface_deferred_status;
+ 
+ 	struct weston_dmabuf_feedback *dmabuf_feedback;
+ 
+@@ -2239,6 +2245,11 @@
+ 	/** wp_alpha_modifier_v1 */
+ 	float alpha_modifier;
+ 	struct weston_alpha_modifier_surface *ams;
++
++	struct weston_coord iosurface_deferred_offset;
++	bool iosurface_geometry_deferred;
++	int32_t iosurface_committed_width;
++	int32_t iosurface_committed_height;
+ };
+ 
+ struct weston_subsurface {
+--- a/libweston/surface-state.c
++++ b/libweston/surface-state.c
+@@ -28,6 +28,10 @@
+ /* Modified 2026-12-14: Queue synchronized content, timing, positions and stacking on IOSurface timelines. */
+ /* Modified 2026-12-17: Track queued IOSurfaces through state changes. */
+ /* Modified 2026-12-18: Tell the renderer when a commit attaches no buffer. */
++/* Modified 2026-12-20: Retire failed IOSurface attachments and complete their callbacks. */
++/* Modified 2026-12-20: Apply child layout and carry offsets and surface state across failed acquires. */
++/* Modified 2026-12-20: Keep buffer geometry deferred until an attachment applies after a failed acquire. */
++/* Modified 2026-12-20: Defer cancelled attachments in commit order and consume offsets once. */
+ 
+ #include "config.h"
+ 
+@@ -98,6 +102,7 @@
+ #ifdef HAVE_PIE_IOSURFACE
+ 	struct wl_list surface_link;
+ 	bool synchronized;
++	bool defer_geometry_after;
+ 	struct weston_subsurface_config *order;
+ 	unsigned int count;
+ #endif
+@@ -175,6 +180,7 @@
+ 	state->release_timeline = NULL;
+ 	state->release_point = 0;
+ 	state->iosurface_queued = false;
++	state->iosurface_acquire_failed = false;
+ 
+ 	state->desired_protection = WESTON_HDCP_DISABLE;
+ 	state->protection_mode = WESTON_SURFACE_PROTECTION_MODE_RELAXED;
+@@ -459,6 +465,54 @@
+ 
+ 	assert(!surface->compositor->latched);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (surface->iosurface_deferred_status) {
++		status |= surface->iosurface_deferred_status;
++		state->buf_offset.c = weston_coord_add(surface->iosurface_deferred_offset,
++						       state->buf_offset.c);
++		surface->iosurface_deferred_offset = weston_coord(0, 0);
++		surface->iosurface_deferred_status = 0;
++	}
++	if (state->iosurface_acquire_failed) {
++		struct wl_resource *cb, *next;
++		struct timespec stamp;
++
++		pie_iosurface_state_fini(state);
++		weston_buffer_reference(&state->buffer_ref, NULL,
++					BUFFER_WILL_NOT_BE_ACCESSED);
++		fd_clear(&state->acquire_fence_fd);
++		weston_buffer_release_reference(&state->buffer_release_ref, NULL);
++		weston_presentation_feedback_discard_list(&state->feedback_list);
++		weston_compositor_read_presentation_clock(surface->compositor, &stamp);
++		wl_resource_for_each_safe(cb, next, &state->frame_callback_list) {
++			wl_callback_send_done(cb, timespec_to_msec(&stamp));
++			wl_resource_destroy(cb);
++		}
++		pixman_region32_clear(&state->damage_surface);
++		pixman_region32_clear(&state->damage_buffer);
++		surface->iosurface_deferred_offset = state->buf_offset.c;
++		state->buf_offset = weston_coord_surface(0, 0, surface);
++		state->fifo_barrier = state->fifo_wait = false;
++		weston_commit_timing_clear_target(&state->update_time);
++		state->flow.id = 0;
++		surface->iosurface_deferred_status = status &
++			(WESTON_SURFACE_DIRTY_SIZE | WESTON_SURFACE_DIRTY_POS |
++			 WESTON_SURFACE_DIRTY_BUFFER_PARAMS | WESTON_SURFACE_DIRTY_INPUT |
++			 WESTON_SURFACE_DIRTY_RATE);
++		if (status & WESTON_SURFACE_DIRTY_BUFFER)
++			surface->iosurface_geometry_deferred = true;
++		status &= WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG;
++		goto apply_subsurfaces;
++	}
++	if (surface->iosurface_geometry_deferred &&
++	    !(status & WESTON_SURFACE_DIRTY_BUFFER)) {
++		surface->iosurface_deferred_status = status & WESTON_SURFACE_DIRTY_SIZE;
++		status &= ~WESTON_SURFACE_DIRTY_SIZE;
++	} else {
++		surface->iosurface_geometry_deferred = false;
++	}
++#endif
++
+ 	surface->flow.id = state->flow.id;
+ 	state->flow.id = 0;
+ 
+@@ -466,6 +520,9 @@
+ 	/* wl_surface.set_buffer_scale */
+ 	/* wp_viewport.set_source */
+ 	/* wp_viewport.set_destination */
++#ifdef HAVE_PIE_IOSURFACE
++	if (!surface->iosurface_geometry_deferred)
++#endif
+ 	surface->buffer_viewport = state->buffer_viewport;
+ 
+ 	/* wp_presentation.feedback */
+@@ -611,6 +668,9 @@
+ 
+ 	wl_signal_emit(&surface->commit_signal, surface);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++apply_subsurfaces:
++#endif
+ 	if (status & WESTON_SURFACE_DIRTY_SUBSURFACE_CONFIG) {
+ #ifdef HAVE_PIE_IOSURFACE
+ 		if (cu)
+@@ -830,6 +890,7 @@
+ 	weston_commit_timing_clear_target(&src->update_time);
+ 
+ 	dst->alpha_modifier = src->alpha_modifier;
++	dst->may_tear = src->may_tear;
+ 
+ 	dst->status |= src->status;
+ 	src->status = WESTON_SURFACE_CLEAN;
+@@ -863,10 +924,39 @@
+ #endif
+ }
+ 
++#ifdef HAVE_PIE_IOSURFACE
++static void
++defer_buffer_geometry(struct weston_surface *surface, struct wl_list *position)
++{
++	struct weston_content_update *previous;
++
++	if (surface->transaction_count &&
++	    position->prev != &surface->transaction_updates) {
++		previous = wl_container_of(position->prev, previous, surface_link);
++		previous->defer_geometry_after = true;
++		return;
++	}
++
++	surface->iosurface_geometry_deferred = true;
++	surface->iosurface_deferred_status |= WESTON_SURFACE_DIRTY_SIZE;
++}
++
++void
++weston_subsurface_discard_cache(struct weston_subsurface *sub)
++{
++	if (sub->cached.status & WESTON_SURFACE_DIRTY_BUFFER)
++		defer_buffer_geometry(sub->surface, &sub->surface->transaction_updates);
++	weston_surface_state_fini(&sub->cached);
++}
++#endif
++
+ static void
+ weston_content_update_fini(struct weston_content_update *cu)
+ {
+ #ifdef HAVE_PIE_IOSURFACE
++	if (cu->defer_geometry_after ||
++	    (cu->state.status & WESTON_SURFACE_DIRTY_BUFFER))
++		defer_buffer_geometry(cu->surface, &cu->surface_link);
+ 	free(cu->order);
+ 	cu->surface->transaction_count--;
+ 	wl_list_remove(&cu->surface_link);
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -28,6 +28,9 @@
+ /* Modified 2026-12-14: Manage IOSurface lifetimes, subsurface links, repaint timers and output feedback. */
+ /* Modified 2026-12-17: Keep callbacks and feedback pending on a held repaint. */
+ /* Modified 2026-12-18: Report the type of the renderer in use. */
++/* Modified 2026-12-20: Check commits without a buffer against the last committed buffer. */
++/* Modified 2026-12-20: Distinguish detaches from geometry changes and discard cached attachments. */
++/* Modified 2026-12-20: Accept an unset viewport source after viewport destruction. */
+ 
+ #include "config.h"
+ 
+@@ -5210,8 +5213,12 @@
+ 	if (vp->buffer.src_width == wl_fixed_from_int(-1))
+ 		return true;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (pend->status & WESTON_SURFACE_DIRTY_BUFFER) {
++#else
+ 	if ((pend->status & WESTON_SURFACE_DIRTY_BUFFER) ||
+ 		(pend->status & WESTON_SURFACE_DIRTY_SIZE)) {
++#endif
+ 		if (pend->buffer_ref.buffer) {
+ 			bool size_ok;
+ 			struct weston_buffer *buf = pend->buffer_ref.buffer;
+@@ -5225,8 +5232,18 @@
+ 			return true;
+ 		}
+ 	} else {
++#ifdef HAVE_PIE_IOSURFACE
++		convert_size_by_transform_scale(&width_from_buffer,
++						&height_from_buffer,
++						surface->iosurface_committed_width,
++						surface->iosurface_committed_height,
++						vp->buffer.transform, vp->buffer.scale);
++		if (width_from_buffer == 0 || height_from_buffer == 0)
++			return true;
++#else
+ 		width_from_buffer = surface->width_from_buffer;
+ 		height_from_buffer = surface->height_from_buffer;
++#endif
+ 	}
+ 
+ 	assert((width_from_buffer == 0) == (height_from_buffer == 0));
+@@ -5271,6 +5288,9 @@
+ 		return true;
+ 	}
+ 
++	if (vp->buffer.src_width == wl_fixed_from_int(-1))
++		return true;
++
+ 	return fixed_is_integer(vp->buffer.src_width) &&
+ 	       fixed_is_integer(vp->buffer.src_height);
+ }
+@@ -5306,11 +5326,17 @@
+ 	 * If we've never had a buffer, we'll be testing 0 dimensions, which
+ 	 * will just magically look ok.
+ 	 */
++#ifdef HAVE_PIE_IOSURFACE
++	if (!(surface->pending.status & WESTON_SURFACE_DIRTY_BUFFER)) {
++		int32_t old_buffer_width = surface->iosurface_committed_width;
++		int32_t old_buffer_height = surface->iosurface_committed_height;
++#else
+ 	if (!buffer) {
+ 		int32_t old_buffer_width = surface->width_from_buffer *
+ 					   surface->buffer_viewport.buffer.scale;
+ 		int32_t old_buffer_height = surface->height_from_buffer *
+ 					    surface->buffer_viewport.buffer.scale;
++#endif
+ 
+ 		if (old_buffer_width % surface->pending.buffer_viewport.buffer.scale ||
+ 		    old_buffer_height % surface->pending.buffer_viewport.buffer.scale) {
+@@ -5382,6 +5408,10 @@
+ #ifdef HAVE_PIE_IOSURFACE
+ 	if (!pie_iosurface_validate_commit(surface))
+ 		return;
++	if (surface->pending.status & WESTON_SURFACE_DIRTY_BUFFER) {
++		surface->iosurface_committed_width = buffer ? buffer->width : 0;
++		surface->iosurface_committed_height = buffer ? buffer->height : 0;
++	}
+ #endif
+ 
+ 	weston_surface_commit(surface);
+@@ -6084,7 +6114,11 @@
+ 		if (sub->parent)
+ 			weston_subsurface_unlink_parent(sub);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++		weston_subsurface_discard_cache(sub);
++#else
+ 		weston_surface_state_fini(&sub->cached);
++#endif
+ 
+ 		sub->surface->committed = NULL;
+ 		sub->surface->committed_private = NULL;

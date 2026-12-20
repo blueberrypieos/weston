@@ -76,6 +76,9 @@ void
 weston_subsurface_cancel_updates(struct weston_subsurface *sub);
 
 void
+weston_subsurface_discard_cache(struct weston_subsurface *sub);
+
+void
 pie_iosurface_hold_drop(struct pie_iosurface_hold *hold);
 
 #define PIE_IOSURFACE_RATE_REPAINTS 60

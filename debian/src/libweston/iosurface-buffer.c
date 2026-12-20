@@ -232,7 +232,6 @@ struct pie_timeline {
 	IOSurfaceTimelineID id;
 	struct wl_list link;
 	struct pie_iosurface_client *owner;
-	uint64_t reached;
 };
 
 static struct pie_iosurface *the_ios;
@@ -686,7 +685,7 @@ receive_notifications(struct pie_iosurface *ios, bool *gpu)
 		IOSurfaceTimelineID id;
 		uint64_t value, cookie;
 		struct armed_notify *an;
-		kern_return_t kr;
+		kern_return_t kr, result;
 
 		kr = mach_msg(&buf.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
 			      sizeof buf, ios->notify_port, 0, MACH_PORT_NULL);
@@ -701,12 +700,14 @@ receive_notifications(struct pie_iosurface *ios, bool *gpu)
 				    mach_error_string(kr));
 			break;
 		}
-		if (!IOSurfaceTimelineParseNotification(&buf.header,
-							buf.header.msgh_size,
-							&id, &value, &cookie)) {
+		if (!IOSurfaceTimelinePIEParseNotification(&buf.header, buf.header.msgh_size,
+							   &id, &value, &cookie, &result)) {
 			mach_msg_destroy(&buf.header);
 			continue;
 		}
+		if (result == kIOReturnAborted)
+			weston_log_scope_printf(ios->log,
+				"iosurface: timeline %u failed at %" PRIu64 "\n", id, value);
 		if (cookie == GPU_NOTIFY_COOKIE) {
 			ios->gpu_armed = 0;
 			*gpu = true;
@@ -716,9 +717,10 @@ receive_notifications(struct pie_iosurface *ios, bool *gpu)
 		an = notify_from_cookie(ios, cookie);
 		if (an)
 			notify_free(ios, an);
-		weston_log_scope_printf(ios->log,
-			"iosurface: timeline %u reached %" PRIu64 " (%u armed)\n",
-			id, value, ios->notify_count);
+		if (result == KERN_SUCCESS)
+			weston_log_scope_printf(ios->log,
+				"iosurface: timeline %u reached %" PRIu64 " (%u armed)\n",
+				id, value, ios->notify_count);
 	}
 	return any;
 }
@@ -1121,18 +1123,15 @@ timeline_notifies_release(struct pie_iosurface *ios, struct pie_timeline *t)
 
 static bool
 timeline_reached(struct pie_iosurface *ios, struct pie_timeline *t,
-		 uint64_t point)
+		 uint64_t point, bool *failed)
 {
-	uint64_t value;
+	kern_return_t kr;
 
-	if (t->reached >= point)
-		return true;
 	if (ios->can_cancel && !ios->force_query && timeline_covered(ios, t->id, point))
 		return false;
-	value = IOSurfaceTimelineGetValue(t->timeline);
-	if (value > t->reached)
-		t->reached = value;
-	return t->reached >= point;
+	kr = IOSurfaceTimelineWait(t->timeline, point, 0, 0);
+	*failed = kr == kIOReturnAborted;
+	return kr == KERN_SUCCESS || *failed;
 }
 
 static bool
@@ -1184,8 +1183,7 @@ timeline_arm(struct pie_iosurface *ios, struct pie_timeline *t,
 	owner->notifies++;
 	weston_log_scope_printf(ios->log,
 		"iosurface: waiting for timeline %u to reach %" PRIu64
-		" (at %" PRIu64 "; %u armed)\n", t->id, point, t->reached,
-		ios->notify_count);
+		" (%u armed)\n", t->id, point, ios->notify_count);
 	return true;
 }
 
@@ -1270,16 +1268,17 @@ gpu_submitted(struct pie_iosurface *ios)
 static bool
 gpu_reached(struct pie_iosurface *ios, uint64_t serial)
 {
-	uint64_t value;
+	kern_return_t kr;
 
 	if (serial <= ios->gpu_completed)
 		return true;
 	if (!ios->gpu_timeline)
 		return false;
-	value = IOSurfaceTimelineGetValue(ios->gpu_timeline);
-	if (value > ios->gpu_completed)
-		ios->gpu_completed = value;
-	return serial <= ios->gpu_completed;
+	kr = IOSurfaceTimelineWait(ios->gpu_timeline, serial, 0, 0);
+	if (kr != KERN_SUCCESS && kr != kIOReturnAborted)
+		return false;
+	ios->gpu_completed = serial;
+	return true;
 }
 
 static void
@@ -1463,7 +1462,7 @@ done:
 }
 
 static void
-point_release(struct pie_timeline **timeline, uint64_t *point)
+point_retire(struct pie_timeline **timeline, uint64_t *point, bool read)
 {
 	struct pie_iosurface *ios = the_ios;
 	struct deferred_release *dr;
@@ -1475,13 +1474,19 @@ point_release(struct pie_timeline **timeline, uint64_t *point)
 			if (dr->retired || dr->timeline != *timeline || dr->point != *point)
 				continue;
 			dr->retired = true;
-			dr->serial = gpu_submitted(ios);
+			dr->serial = read ? gpu_submitted(ios) : 0;
 			point_set(timeline, point, NULL, 0);
 			release_ready(ios);
 			return;
 		}
 	}
 	point_cancel(timeline, point);
+}
+
+static void
+point_release(struct pie_timeline **timeline, uint64_t *point)
+{
+	point_retire(timeline, point, true);
 }
 
 static struct pie_iosurface_hold *
@@ -1594,6 +1599,8 @@ pie_iosurface_state_move(struct weston_surface_state *dst,
 	unqueue_implicit(dst);
 	dst->iosurface_queued = src->iosurface_queued;
 	src->iosurface_queued = false;
+	dst->iosurface_acquire_failed = src->iosurface_acquire_failed;
+	src->iosurface_acquire_failed = false;
 	point_release(&dst->release_timeline, &dst->release_point);
 	point_move(&dst->acquire_timeline, &dst->acquire_point,
 		   &src->acquire_timeline, &src->acquire_point);
@@ -1619,7 +1626,9 @@ pie_iosurface_state_fini(struct weston_surface_state *state)
 {
 	unqueue_implicit(state);
 	point_set(&state->acquire_timeline, &state->acquire_point, NULL, 0);
-	point_release(&state->release_timeline, &state->release_point);
+	point_retire(&state->release_timeline, &state->release_point,
+		     !state->iosurface_acquire_failed);
+	state->iosurface_acquire_failed = false;
 }
 
 static void feedback_orphan(struct weston_surface *surface);
@@ -1713,7 +1722,14 @@ pie_iosurface_state_ready(struct weston_surface *surface,
 
 	if (!t || !ios)
 		return true;
-	if (timeline_reached(ios, t, state->acquire_point)) {
+	if (timeline_reached(ios, t, state->acquire_point, &state->iosurface_acquire_failed)) {
+		if (state->iosurface_acquire_failed && !surface->iosurface_drop_logged) {
+			surface->iosurface_drop_logged = true;
+			weston_log_scope_printf(ios->log,
+				"iosurface: wl_surface@%u dropped a buffer after timeline %u failed at %" PRIu64 "\n",
+				surface->resource ? wl_resource_get_id(surface->resource) : 0,
+				t->id, state->acquire_point);
+		}
 		ios->gated_ready++;
 		return true;
 	}
@@ -2326,7 +2342,6 @@ pie_iosurface_set_renderer(const struct pie_iosurface_renderer *renderer)
 		return;
 	ios->renderer = *renderer;
 	ios->gpu_timeline = (IOSurfaceTimelineRef)CFRetain(renderer->gpu_timeline);
-	ios->gpu_completed = IOSurfaceTimelineGetValue(ios->gpu_timeline);
 }
 
 WL_EXPORT void
@@ -2392,6 +2407,7 @@ pie_iosurface_shutdown(struct weston_compositor *compositor)
 	struct deferred_release *dr;
 	struct pie_iosurface_hold *h, *htmp;
 	uint64_t submitted;
+	kern_return_t kr = KERN_SUCCESS;
 
 	if (!ios || ios->compositor != compositor)
 		return;
@@ -2403,9 +2419,10 @@ pie_iosurface_shutdown(struct weston_compositor *compositor)
 	wl_list_for_each(dr, &ios->deferred_releases, link)
 		dr->retired = true;
 	submitted = gpu_submitted(ios);
-	if (!ios->gpu_timeline || gpu_reached(ios, submitted) ||
-	    IOSurfaceTimelineWait(ios->gpu_timeline, submitted, 0,
-				  SHUTDOWN_GPU_WAIT_NS) == KERN_SUCCESS)
+	if (ios->gpu_timeline && submitted > ios->gpu_completed)
+		kr = IOSurfaceTimelineWait(ios->gpu_timeline, submitted, 0,
+					   SHUTDOWN_GPU_WAIT_NS);
+	if (kr == KERN_SUCCESS || kr == kIOReturnAborted)
 		ios->gpu_completed = UINT64_MAX;
 	else {
 		weston_log("iosurface: shutdown: the GPU did not complete serial %" PRIu64

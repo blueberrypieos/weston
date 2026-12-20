@@ -163,6 +163,7 @@ static void pie_session_lost(struct pie_backend *b);
 static void pie_import_destroy(struct pie_import *import);
 static int pie_import_release_handle(struct pie_import *import);
 static void pie_collect(struct pie_backend *b);
+static void pie_pending_failed(struct pie_output *o, uint32_t result);
 static int pie_rpc(struct pie_backend *b, struct gpud_display_request *req, union pie_reply *reply);
 
 static bool
@@ -515,11 +516,28 @@ pie_frame_destroy(struct pie_frame *frame)
 	free(frame);
 }
 
+static bool
+pie_frame_released(struct pie_frame *f)
+{
+	kern_return_t kr = IOSurfaceTimelineWait(f->release, 1, 0, 0);
+	return kr == KERN_SUCCESS || kr == kIOReturnAborted;
+}
+
+static bool
+pie_frame_failed(struct pie_backend *b, struct pie_frame *f)
+{
+	if (IOSurfaceTimelineWait(f->release, 1, 0, 0) == kIOReturnAborted)
+		return true;
+	if (!f->render_point) return false;
+	IOSurfaceTimelineRef timeline = b->compositor->renderer->vulkan->render_timeline(b->compositor);
+	return timeline && IOSurfaceTimelineWait(timeline, f->render_point, 0, 0) == kIOReturnAborted;
+}
+
 static void
 pie_retire(struct pie_backend *b, struct pie_frame *frame)
 {
 	if (!frame) return;
-	if (!frame->submitted || IOSurfaceTimelineGetValue(frame->release) >= 1)
+	if (!frame->submitted || pie_frame_released(frame))
 		pie_frame_destroy(frame);
 	else
 		wl_list_insert(b->retired.prev, &frame->link);
@@ -529,8 +547,20 @@ static void
 pie_collect(struct pie_backend *b)
 {
 	struct pie_frame *f, *next;
+	struct pie_output *o;
+	wl_list_for_each(o, &b->outputs, link) {
+		f = o->frames.pending;
+		if (f && f->submitted && pie_frame_failed(b, f))
+			pie_pending_failed(o, GPUD_DISPLAY_ECANCELED);
+		f = o->frames.current;
+		if (f && IOSurfaceTimelineWait(f->release, 1, 0, 0) == kIOReturnAborted) {
+			o->frames.current = NULL;
+			pie_frame_destroy(f);
+			o->full_damage = o->retry_repaint = true;
+		}
+	}
 	wl_list_for_each_safe(f, next, &b->retired, link) {
-		if (IOSurfaceTimelineGetValue(f->release) >= 1) {
+		if (pie_frame_released(f)) {
 			pie_frame_destroy(f);
 			continue;
 		}
@@ -774,6 +804,10 @@ pie_handle_event(struct pie_backend *b, const struct gpud_display_event *e)
 			continue;
 		}
 		if (e->kind != GPUD_DISPLAY_PRESENTED) continue;
+		if (pie_frame_failed(b, o->frames.pending)) {
+			pie_pending_failed(o, GPUD_DISPLAY_ECANCELED);
+			continue;
+		}
 		struct timespec stamp;
 		uint64_t now = pie_now();
 		weston_compositor_read_presentation_clock(b->compositor, &stamp);
@@ -1267,7 +1301,14 @@ pie_slot_rendering(struct pie_output *o, const struct pie_slot *slot)
 	const struct vulkan_renderer_interface *vulkan = compositor->renderer->vulkan;
 	uint64_t point = vulkan->render_point(slot->renderbuffer);
 	IOSurfaceTimelineRef timeline = vulkan->render_timeline(compositor);
-	return point && timeline && IOSurfaceTimelineGetValue(timeline) < point;
+	if (!point) return false;
+	if (!timeline) return true;
+	kern_return_t kr = IOSurfaceTimelineWait(timeline, point, 0, 0);
+	if (kr == kIOReturnAborted) {
+		o->full_damage = true;
+		return false;
+	}
+	return kr != KERN_SUCCESS;
 }
 
 static struct pie_frame *
@@ -1495,11 +1536,12 @@ failed:
 	return -1;
 }
 
-static bool
+static kern_return_t
 pie_render_pending(struct pie_backend *b, uint64_t point)
 {
 	IOSurfaceTimelineRef timeline = b->compositor->renderer->vulkan->render_timeline(b->compositor);
-	return timeline && IOSurfaceTimelineWait(timeline, point, kIOSurfaceTimelineWaitPending, 0) == KERN_SUCCESS;
+	return timeline ? IOSurfaceTimelineWait(timeline, point, kIOSurfaceTimelineWaitPending, 0) :
+			  kIOReturnNotOpen;
 }
 
 static void
@@ -1510,7 +1552,13 @@ pie_output_send(struct pie_backend *b, struct pie_output *o)
 	struct pie_frame *f = o->frames.pending;
 	if (!f || f->submitted) return;
 	if (f->render_point) {
-		switch (pie_render_wait_step(&o->render, f->cookie, pie_render_pending(b, f->render_point), pie_now())) {
+		kern_return_t kr = pie_render_pending(b, f->render_point);
+		if (kr == kIOReturnAborted) {
+			o->render.waiting = false;
+			pie_pending_failed(o, GPUD_DISPLAY_ECANCELED);
+			return;
+		}
+		switch (pie_render_wait_step(&o->render, f->cookie, kr == KERN_SUCCESS, pie_now())) {
 		case PIE_RENDER_POLL:
 			wl_event_source_timer_update(o->render_timer, pie_render_poll_ms(&o->render));
 			return;

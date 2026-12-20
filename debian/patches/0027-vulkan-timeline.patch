@@ -1,0 +1,149 @@
+Description: Fail rejected and lost Vulkan render points
+ Retire earlier submissions before failing a rejected repaint. Fail
+ outstanding render points on device loss. Reuse pending and completed
+ IOSurface copies. Retry a copy when its render point fails.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-20
+---
+--- a/libweston/renderer-vulkan/vulkan-renderer-internal.h
++++ b/libweston/renderer-vulkan/vulkan-renderer-internal.h
+@@ -31,6 +31,7 @@
+ /* Modified 2026-12-18: Record the uniform buffer offset alignment. */
+ /* Modified 2026-12-18: Add the IOSurface and timeline semaphore extensions and the render timeline. */
+ /* Modified 2026-12-18: Count memory allocations, record renderer failures and stop on device loss. */
++/* Modified 2026-12-20: Record a rejected render point until earlier work retires. */
+ 
+ #ifndef VULKAN_RENDERER_INTERNAL_H
+ #define VULKAN_RENDERER_INTERNAL_H
+@@ -198,6 +199,7 @@
+ 	IOSurfaceTimelineRef render_timeline;
+ 	VkSemaphore render_semaphore;
+ 	uint64_t render_submitted;
++	uint64_t render_rejected;
+ 	PFN_vkGetPhysicalDeviceImageFormatProperties2KHR get_image_format_properties2;
+ 	uint32_t foreign_queue_family;
+ 	uint32_t iosurface_max_dimension;
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -42,6 +42,8 @@
+  * Vulkan errors from client-driven paths and stop on device loss. */
+ /* Modified 2026-12-18: Drop the buffer of a surface that detaches it. */
+ /* Modified 2026-12-19: Ask the backend about device loss before reporting a Vulkan failure. */
++/* Modified 2026-12-20: Fail rejected and lost render points. Retry failed IOSurface copies. */
++/* Modified 2026-12-20: Reuse pending IOSurface copies. */
+ 
+ #include "config.h"
+ 
+@@ -280,6 +282,7 @@
+ 	VkImage iosurface_image;
+ 	VkDeviceMemory iosurface_memory;
+ 	bool iosurface_ready;
++	uint64_t copy_point;
+ 	bool iosurface_upload;
+ 	bool iosurface_sampled;
+ 	unsigned int upload_failures;
+@@ -536,9 +539,36 @@
+ #define VULKAN_FRAME_TEXTURES UINT32_MAX
+ #endif
+ 
++#ifdef HAVE_PIE_IOSURFACE
++static void
++fail_render_points(struct vulkan_renderer *vr, bool lost)
++{
++	uint64_t point = vr->render_rejected;
++	kern_return_t kr;
++
++	if (lost && !point)
++		point = vr->render_submitted;
++	if (!point || !vr->render_timeline)
++		return;
++	if (!lost && vr->render_submitted) {
++		kr = IOSurfaceTimelineWait(vr->render_timeline, vr->render_submitted, 0, 0);
++		if (kr != KERN_SUCCESS && kr != kIOReturnAborted)
++			return;
++	}
++	kr = IOSurfaceTimelineFail(vr->render_timeline, point);
++	if (kr == KERN_SUCCESS)
++		vr->render_rejected = 0;
++	else
++		weston_log("Vulkan: failing render point %" PRIu64 " returned 0x%x\n", point, kr);
++}
++#endif
++
+ static void
+ vulkan_renderer_fail(struct vulkan_renderer *vr, const char *what, VkResult result)
+ {
++#ifdef HAVE_PIE_IOSURFACE
++	fail_render_points(vr, result == VK_ERROR_DEVICE_LOST);
++#endif
+ 	if (vr->failed)
+ 		return;
+ 	vr->failed = true;
+@@ -3085,9 +3115,11 @@
+ 			continue;
+ 		}
+ 
+-		if ((vs->iosurface_copied_id == vb->id &&
+-		     vs->iosurface_copied_serial == surface->iosurface_commit_serial) ||
+-		    vb->copied_repaint == vr->repaint_serial)
++		if (vb->copied_repaint == vr->repaint_serial)
++			continue;
++		if (vs->iosurface_copied_id == vb->id &&
++		    vs->iosurface_copied_serial == surface->iosurface_commit_serial &&
++		    IOSurfaceTimelineWait(vr->render_timeline, vb->copy_point, 0, 0) != kIOReturnAborted)
+ 			continue;
+ 		copy = wl_array_add(&vr->iosurface_copies, sizeof(*copy));
+ 		if (!copy) {
+@@ -3149,12 +3181,13 @@
+ }
+ 
+ static void
+-commit_iosurface_copies(struct vulkan_renderer *vr)
++commit_iosurface_copies(struct vulkan_renderer *vr, uint64_t point)
+ {
+ 	struct iosurface_copy *copy;
+ 
+ 	wl_array_for_each(copy, &vr->iosurface_copies) {
+ 		copy->vb->iosurface_ready = true;
++		copy->vb->copy_point = point;
+ 		copy->vs->iosurface_copied_id = copy->vb->id;
+ 		copy->vs->iosurface_copied_serial = copy->serial;
+ 	}
+@@ -3511,19 +3544,27 @@
+ 
+ 	result = vkResetFences(vr->dev, 1, &fr->fence);
+ 	if (result != VK_SUCCESS) {
++#ifdef HAVE_PIE_IOSURFACE
++		if (vo->output_type != VULKAN_OUTPUT_SWAPCHAIN)
++			vr->render_rejected = render_point;
++#endif
+ 		vulkan_renderer_fail(vr, "resetting a repaint fence", result);
+ 		repaint_failed(vr, output);
+ 		return;
+ 	}
+ 	result = vkQueueSubmit(vr->queue, 1, &submit_info, fr->fence);
+ 	if (result != VK_SUCCESS) {
++#ifdef HAVE_PIE_IOSURFACE
++		if (vo->output_type != VULKAN_OUTPUT_SWAPCHAIN)
++			vr->render_rejected = render_point;
++#endif
+ 		vulkan_renderer_fail(vr, "submitting a repaint", result);
+ 		output->will_repaint = false;
+ 		return;
+ 	}
+ 	vr->failed_repaints = 0;
+ #ifdef HAVE_PIE_IOSURFACE
+-	commit_iosurface_copies(vr);
++	commit_iosurface_copies(vr, render_point);
+ #endif
+ 
+ #ifdef HAVE_PIE_IOSURFACE
+@@ -5781,6 +5822,7 @@
+ 		vulkan_ok(vr, vkDeviceWaitIdle(vr->dev), "waiting for the device");
+ 
+ #ifdef HAVE_PIE_IOSURFACE
++	fail_render_points(vr, false);
+ 	destroy_iosurface_states(vr);
+ 	if (vr->render_semaphore)
+ 		pie_iosurface_renderer_destroyed();

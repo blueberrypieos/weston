@@ -23,3 +23,5 @@
 0023-vulkan-limits.patch
 0024-renderer-detach.patch
 0025-shutdown-animations.patch
+0026-iosurface-acquire.patch
+0027-vulkan-timeline.patch
