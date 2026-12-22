@@ -224,7 +224,7 @@ gamepad_now(void)
 {
 	struct timespec now;
 
-	clock_gettime(CLOCK_UPTIME_RAW, &now);
+	clock_gettime(CLOCK_MONOTONIC, &now);
 	return timespec_to_usec(&now);
 }
 
@@ -679,7 +679,7 @@ switcher_press(struct weston_pie_input *input, uint32_t key)
 
 	if (!kbd || kbd->grab != input->switcher || !input->compositor->session_active)
 		return;
-	clock_gettime(CLOCK_UPTIME_RAW, &now);
+	clock_gettime(CLOCK_MONOTONIC, &now);
 	weston_compositor_wake(input->compositor);
 	weston_key_event_init(&event, &now, input->seat, key,
 			      WL_KEYBOARD_KEY_STATE_PRESSED, STATE_UPDATE_NONE);
@@ -710,7 +710,7 @@ desktop_binding(struct weston_pie_input *input, uint32_t key)
 	if (previous != &kbd->default_grab && previous != &kbd->input_method_grab)
 		return;
 
-	clock_gettime(CLOCK_UPTIME_RAW, &now);
+	clock_gettime(CLOCK_MONOTONIC, &now);
 	weston_compositor_wake(input->compositor);
 	seat->modifier_state = mod;
 	input->opening_switcher = key == KEY_TAB;
@@ -816,7 +816,7 @@ pad_button(struct pie_device *d, uint32_t button, bool pressed)
 		if (other != d && (button == BTN_LEFT ? other->pad.south : other->pad.east))
 			return;
 	}
-	clock_gettime(CLOCK_UPTIME_RAW, &now);
+	clock_gettime(CLOCK_MONOTONIC, &now);
 	weston_pointer_button_event_init(&event, &now, d->input->seat, button,
 			pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
 	notify_button(&event);
@@ -992,7 +992,7 @@ pad_tick(void *data)
 			switcher_stick_step(d);
 		return 0;
 	}
-	clock_gettime(CLOCK_UPTIME_RAW, &now);
+	clock_gettime(CLOCK_MONOTONIC, &now);
 	ms = timespec_to_msec(&now);
 	if (direction.x || direction.y) {
 		struct weston_output *output = weston_shell_utils_get_focused_output(seat->compositor);
@@ -1109,7 +1109,7 @@ pad_event(struct pie_device *d, const struct input_event *event)
 	}
 	after = pad_direction(pad);
 	if ((after.x || after.y) && before.x * after.x + before.y * after.y <= 0) {
-		clock_gettime(CLOCK_UPTIME_RAW, &now);
+		clock_gettime(CLOCK_MONOTONIC, &now);
 		pad->started = timespec_to_msec(&now);
 		pad->last = pad->started - 16;
 		pad_tick(d);

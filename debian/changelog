@@ -1,3 +1,12 @@
+weston (16.0.1+ds2-4) blueberry-pie-os; urgency=medium
+
+  * With kernel 12377.121.6+pie23 and later, gamepad events use the
+    monotonic clock. Use the same clock for focus changes and gamepad
+    actions. Buttons and sticks were ignored for several seconds after
+    each focus change.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 22 Dec 2026 00:11:49 +0000
+
 weston (16.0.1+ds2-3) blueberry-pie-os; urgency=medium
 
   * Require IOSurface framework 3. Drop buffers whose acquire point

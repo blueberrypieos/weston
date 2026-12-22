@@ -1,7 +1,7 @@
 Description: Generate the PIE gamepad protocol and track seat focus and grabs
 Author: The Blueberry Pie OS Authors
 Forwarded: not-needed
-Last-Update: 2026-12-17
+Last-Update: 2026-12-22
 ---
 --- a/protocol/meson.build
 +++ b/protocol/meson.build
@@ -50,7 +50,7 @@ Last-Update: 2026-12-17
   */
  /* Modified 2026-12-14: Track PIE focus, keyboard state and shared pointer button dispatch. */
 +/* Modified 2026-12-15: Update gamepad focus with keyboard focus. */
-+/* Modified 2026-12-17: Time gamepad focus with uptime. Track grabs and keyboard removal. */
++/* Modified 2026-12-22: Time gamepad focus with the monotonic clock. Track grabs and keyboard removal. */
  
  #include "config.h"
  #ifdef HAVE_PIE_INPUT
@@ -129,7 +129,7 @@ Last-Update: 2026-12-17
 +	struct timespec now;
 +	bool changing = seat->keyboard_device_count && keyboard->focus != surface;
 +	if (changing) {
-+		clock_gettime(CLOCK_UPTIME_RAW, &now);
++		clock_gettime(CLOCK_MONOTONIC, &now);
 +		if (keyboard->focus)
 +			weston_pie_input_keyboard_focus(seat, NULL, &now);
 +	}

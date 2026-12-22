@@ -57,9 +57,9 @@ gamepad seat, releasing its wl_seat or removing the seat global makes
 its gamepads inert. The app destroys each inert object.
 After enter, Weston sends the current values of displaced axes and a frame.
 A button held at enter stays hidden until its next press.
-Gamepad, keyboard and pointer events use milliseconds of uptime.
+Gamepad, keyboard and pointer events use milliseconds of the monotonic clock.
 Focus changes and queued events use the same clock in microseconds.
-Time spent suspended leaves this clock unchanged.
+This clock counts time spent asleep. Only time awake counts toward a MODE hold.
 The virtual pointer pauses while that app has a gamepad seat.
 Other apps can use the pointer in both windowed and fullscreen mode.
 Weston keeps MODE. On pads that use Select and Start for the switcher,
