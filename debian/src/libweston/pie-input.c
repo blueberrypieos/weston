@@ -71,9 +71,12 @@ struct weston_pie_input {
 	struct wl_listener caps;
 	struct weston_surface *fallback;
 	struct wl_listener fallback_destroy, fallback_unmap;
-	struct wl_resource *surface;
+	struct wl_resource *target, *surface;
 	int64_t pointer_resume_usec;
-	bool subscribed, suspended, grabbed, opening_pad, pad_keyboard;
+	bool subscribed, suspended, grabbed, pointer_grabbed, opening_pad, pad_keyboard;
+	const struct weston_pointer_grab_interface *pointer_grab, *busy_cursor;
+	bool any_grab;
+	unsigned grab_changes;
 	struct weston_seat *seat;
 	struct wl_event_source *mode_timer;
 	struct pie_device *mode_device;
@@ -283,43 +286,50 @@ gamepad_enter(struct pie_device *d, struct gamepad *pad, int64_t usec)
 	gamepad_axes(d, pad, usec / 1000, true);
 }
 
+static bool
+gamepad_subscribed(struct weston_pie_input *input)
+{
+	struct wl_resource *seat;
+
+	if (!input->target || input->pointer_grabbed || input->switcher)
+		return false;
+	wl_resource_for_each(seat, &input->seats)
+		if (wl_resource_get_client(seat) == wl_resource_get_client(input->target))
+			return true;
+	return false;
+}
+
 static void
 gamepad_update_pointer(struct weston_pie_input *input)
 {
-	struct wl_resource *seat;
 	bool was_subscribed = input->subscribed;
 
-	input->subscribed = false;
-	wl_resource_for_each(seat, &input->seats) {
-		if (input->surface &&
-		    wl_resource_get_client(seat) == wl_resource_get_client(input->surface)) {
-			input->subscribed = true;
-			if (!was_subscribed)
-				reset_gamepads(input);
-			return;
-		}
-	}
-	if (was_subscribed)
+	input->subscribed = gamepad_subscribed(input);
+	if (input->subscribed && !was_subscribed)
+		reset_gamepads(input);
+	else if (!input->subscribed && was_subscribed)
 		input->pointer_resume_usec = gamepad_now();
 }
 
 static void
 gamepad_set_focus(struct weston_pie_input *input, struct weston_surface *target, int64_t usec)
 {
-	struct wl_resource *surface = target && !input->suspended && !input->grabbed &&
-		input->compositor->session_active ? target->resource : NULL;
+	struct wl_resource *surface;
 	struct pie_device *d;
 	struct gamepad *pad;
 
-	if (input->surface == surface)
-		return;
-	input->surface = surface;
-	wl_list_for_each(d, &input->devices, link)
-		wl_list_for_each(pad, &d->gamepads, link)
-			gamepad_leave(d, pad, usec);
-	wl_list_for_each(d, &input->devices, link)
-		wl_list_for_each(pad, &d->gamepads, link)
-			gamepad_enter(d, pad, usec);
+	input->target = target ? target->resource : NULL;
+	surface = !input->suspended && !input->grabbed &&
+		input->compositor->session_active ? input->target : NULL;
+	if (input->surface != surface) {
+		input->surface = surface;
+		wl_list_for_each(d, &input->devices, link)
+			wl_list_for_each(pad, &d->gamepads, link)
+				gamepad_leave(d, pad, usec);
+		wl_list_for_each(d, &input->devices, link)
+			wl_list_for_each(pad, &d->gamepads, link)
+				gamepad_enter(d, pad, usec);
+	}
 	gamepad_update_pointer(input);
 }
 
@@ -347,9 +357,9 @@ weston_pie_input_surface_destroyed(struct weston_seat *seat,
 	struct pie_device *d;
 	struct gamepad *pad;
 
-	if (!input || input->surface != surface)
+	if (!input || input->target != surface)
 		return;
-	input->surface = NULL;
+	input->target = input->surface = NULL;
 	wl_list_for_each(d, &input->devices, link)
 		wl_list_for_each(pad, &d->gamepads, link)
 			if (pad->surface == surface)
@@ -423,15 +433,54 @@ weston_pie_input_fallback_focus(struct weston_seat *seat, struct weston_surface 
 	gamepad_focus(input);
 }
 
+static void
+gamepad_update_grab(struct weston_pie_input *input)
+{
+	bool pointer = input->pointer_grab && input->pointer_grab != input->busy_cursor;
+
+	if (input->grab_changes ||
+	    (input->grabbed == input->any_grab && input->pointer_grabbed == pointer))
+		return;
+	input->grabbed = input->any_grab;
+	input->pointer_grabbed = pointer;
+	gamepad_focus(input);
+}
+
 void
-weston_pie_input_grab(struct weston_seat *seat, bool grabbed)
+weston_pie_input_grab(struct weston_seat *seat, bool grabbed,
+		      const struct weston_pointer_grab_interface *pointer)
 {
 	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
 
-	if (!input || input->grabbed == grabbed)
+	if (!input)
 		return;
-	input->grabbed = grabbed;
-	gamepad_focus(input);
+	input->any_grab = grabbed;
+	input->pointer_grab = pointer;
+	gamepad_update_grab(input);
+}
+
+WL_EXPORT void
+weston_pie_input_grab_change(struct weston_seat *seat, bool begin)
+{
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
+
+	if (!input)
+		return;
+	if (begin)
+		input->grab_changes++;
+	else
+		input->grab_changes--;
+	gamepad_update_grab(input);
+}
+
+WL_EXPORT void
+weston_pie_input_busy_cursor(struct weston_seat *seat,
+			     const struct weston_pointer_grab_interface *interface)
+{
+	struct weston_pie_input *input = weston_pie_input_for_seat(seat);
+
+	if (input)
+		input->busy_cursor = interface;
 }
 
 static void
@@ -796,8 +845,7 @@ mode_event(struct weston_pie_input *input, struct pie_device *d, int value)
 static bool
 pointer_paused(struct weston_pie_input *input)
 {
-	return input->subscribed || (input->grabbed && !input->switcher) ||
-		!input->compositor->session_active ||
+	return input->subscribed || !input->compositor->session_active ||
 		wl_list_empty(&input->compositor->output_list);
 }
 
@@ -849,10 +897,13 @@ reset_gamepads(struct weston_pie_input *input)
 void
 weston_pie_input_button_dispatch(struct weston_pie_input *input, bool begin)
 {
-	if (begin)
+	if (begin) {
 		input->button_depth++;
-	else if (!--input->button_depth && input->reset_pending)
-		reset_gamepads(input);
+	} else if (!--input->button_depth && input->reset_pending) {
+		input->reset_pending = false;
+		if (input->subscribed)
+			reset_gamepads(input);
+	}
 }
 
 WL_EXPORT bool
@@ -874,6 +925,7 @@ weston_pie_input_switcher(struct weston_keyboard *keyboard,
 		}
 	}
 	input->switcher = grab;
+	gamepad_update_pointer(input);
 	return input->opening_switcher;
 }
 
@@ -1268,7 +1320,7 @@ weston_pie_input_seat_removed(struct weston_seat *seat)
 	wl_list_remove(&input->caps.link);
 	clear_fallback(input);
 	input->seat = NULL;
-	input->surface = NULL;
+	input->target = input->surface = NULL;
 	input->switcher = NULL;
 	cancel_mode(input);
 	wl_resource_for_each_safe(resource, tmp, &input->seats)

@@ -44,7 +44,7 @@ Depends: libsystem (>= 1356-9), libwayland (>= 1.26.0+ds1-1),
  pieosurfaceframework (>= 3), corefoundation (>= 1153.18+ds1-2),
  libbsm (>= 21+ds3-3), libcairo (>= 1.18.6+ds1-1),
  libpng (>= 1.6.59+ds1-1), libvulkan (>= 1.4.363.0+ds1-1)
-Breaks: mesa-vulkan-drivers (<< 26.2.5+ds1-4),
+Breaks: mesa-vulkan-drivers (<< 26.3.2+ds1-6),
  blueberry-pie-os-kernel (<< 12377.121.6+pie23)
 Description: compositor library and display backends
  Libweston composes surfaces and handles input and presentation timing.

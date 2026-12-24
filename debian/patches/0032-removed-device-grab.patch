@@ -1,0 +1,47 @@
+Description: Restore the default grab when the last device goes away
+ A menu grabs the pointer, the keyboard and the touch screen. When the last
+ device of a kind is removed, the menu closes and its cleanup skips that
+ kind of device. The old grab stays and is used again by the next device.
+ Restore the default grab after the cancel and update the gamepad focus.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-24
+---
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -27,6 +27,7 @@
+ /* Modified 2026-12-14: Track PIE focus, keyboard state and shared pointer button dispatch. */
+ /* Modified 2026-12-15: Update gamepad focus with keyboard focus. */
+ /* Modified 2026-12-24: Time gamepad focus with the monotonic clock. Track grabs and keyboard removal. */
++/* Modified 2026-12-24: Restore the default grab when the last device of a kind goes away. */
+ 
+ #include "config.h"
+ #ifdef HAVE_PIE_INPUT
+@@ -4413,6 +4414,9 @@
+ #endif
+ 		weston_keyboard_set_focus(seat->keyboard_state, NULL);
+ 		weston_keyboard_cancel_grab(seat->keyboard_state);
++		if (seat->keyboard_state->grab != &seat->keyboard_state->input_method_grab)
++			seat->keyboard_state->grab = &seat->keyboard_state->default_grab;
++		pie_update_grabs(seat);
+ 		weston_keyboard_reset_state(seat->keyboard_state);
+ 		seat_send_updated_caps(seat);
+ 	}
+@@ -4452,6 +4456,8 @@
+ 	if (seat->pointer_device_count == 0) {
+ 		weston_pointer_clear_focus(pointer);
+ 		weston_pointer_cancel_grab(pointer);
++		pointer->grab = &pointer->default_grab;
++		pie_update_grabs(seat);
+ 
+ 		if (pointer->sprite)
+ 			pointer_unmap_sprite(pointer);
+@@ -4547,6 +4553,8 @@
+ 	if (seat->touch_device_count == 0) {
+ 		weston_touch_set_focus(seat->touch_state, NULL);
+ 		weston_touch_cancel_grab(seat->touch_state);
++		seat->touch_state->grab = &seat->touch_state->default_grab;
++		pie_update_grabs(seat);
+ 		weston_touch_reset_state(seat->touch_state);
+ 		seat_send_updated_caps(seat);
+ 	}

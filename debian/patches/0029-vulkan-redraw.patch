@@ -1,0 +1,545 @@
+Description: Redraw the whole output from undefined tiles
+ Add a render pass with a load op of DONT_CARE. Use it when opaque surfaces
+ cover the output and the undamaged part to draw again is at most half
+ an output, counted once for each surface. Widen the damage of the
+ render buffer to the output. Check the recorded draws, and record the
+ repaint again with the damage and the loading render pass when a pixel
+ or a surface is missing. Mark an IOSurface as rendered once its repaint
+ is submitted. Clear an IOSurface to black when its first repaint uses
+ the loading render pass.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-23
+---
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -45,12 +45,14 @@
+ /* Modified 2026-12-20: Fail rejected and lost render points. Retry failed IOSurface copies. */
+ /* Modified 2026-12-20: Reuse pending IOSurface copies. */
+ /* Modified 2026-12-22: Offer tiled client IOSurfaces and sample them directly. */
++/* Modified 2026-12-23: Redraw the whole output in a render pass with a load op of DONT_CARE. */
+ 
+ #include "config.h"
+ 
+ #include <fcntl.h>
+ #include <inttypes.h>
+ #include <linux/input.h>
++#include <math.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -227,6 +229,11 @@ struct vulkan_output_state {
+ 
+ 	const struct pixel_format_info *pixel_format;
+ 	VkRenderPass renderpass;
++	VkRenderPass redraw_renderpass;
++	bool redraw;
++	bool redraw_incomplete;
++	pixman_region32_t redraw_damage;
++	pixman_region32_t redraw_drawn;
+ 	enum vulkan_output_type output_type;
+ 	struct {
+ 		VkSwapchainKHR swapchain;
+@@ -527,6 +534,8 @@ transition_image_layout(VkCommandBuffer
+ #define VULKAN_FENCE_TIMEOUT_NS 2000000000ull
+ #define VULKAN_REPAINT_FAILURE_LIMIT 5
+ #define VULKAN_MAX_FANS 65536U
++#define VULKAN_REDRAW_EXTRA_DIVISOR 2
++#define VULKAN_REDRAW_MAX_POSITION 65536
+ #define VULKAN_MAX_FRAME_FANS VULKAN_MAX_FANS
+ #define VULKAN_FRAME_VBUFS 8U
+ #define VULKAN_VBUF_BASE_SIZE (64U * 1024U)
+@@ -907,6 +916,7 @@ vulkan_renderer_output_destroy(struct we
+ 	vulkan_ok(vr, vkQueueWaitIdle(vr->queue), "waiting for the queue");
+ 
+ 	vkDestroyRenderPass(vr->dev, vo->renderpass, NULL);
++	vkDestroyRenderPass(vr->dev, vo->redraw_renderpass, NULL);
+ 
+ 	for (unsigned int i = 0; i < vo->num_frames; ++i) {
+ 		struct vulkan_renderer_frame *fr = &vo->frames[i];
+@@ -953,6 +963,8 @@ vulkan_renderer_output_destroy(struct we
+ 		wl_event_source_remove(vo->deferred_timer);
+ 	pixman_region32_fini(&vo->deferred);
+ 	pixman_region32_fini(&vo->deferred_last);
++	pixman_region32_fini(&vo->redraw_damage);
++	pixman_region32_fini(&vo->redraw_drawn);
+ 	free(vo);
+ }
+ 
+@@ -2083,7 +2095,7 @@ generate_fans(struct weston_paint_node *
+ 	return nvtx;
+ }
+ 
+-static void
++static bool
+ repaint_region(struct vulkan_renderer *vr,
+ 	       struct weston_paint_node *pnode,
+ 	       pixman_region32_t *region,
+@@ -2117,7 +2129,7 @@ repaint_region(struct vulkan_renderer *v
+ 		retry_after_memory_failure(vr);
+ 		wl_array_release(&vertices);
+ 		wl_array_release(&vtxcnt);
+-		return;
++		return false;
+ 	}
+ 	if (!ok || nfans > VULKAN_MAX_FRAME_FANS - vr->frame_fans) {
+ 		if (ok)
+@@ -2128,7 +2140,7 @@ repaint_region(struct vulkan_renderer *v
+ 				 ok ? "drawn in a later repaint" : "not drawn");
+ 		wl_array_release(&vertices);
+ 		wl_array_release(&vtxcnt);
+-		return;
++		return false;
+ 	}
+ 
+ 	struct vulkan_renderer_frame_vbuf *vbuf = get_vertex_buffer(vr, fr, vertices.size);
+@@ -2141,7 +2153,7 @@ repaint_region(struct vulkan_renderer *v
+ 	if (!vbuf || !pipeline) {
+ 		wl_array_release(&vertices);
+ 		wl_array_release(&vtxcnt);
+-		return;
++		return false;
+ 	}
+ 	vr->frame_fans += nfans;
+ 
+@@ -2163,6 +2175,7 @@ repaint_region(struct vulkan_renderer *v
+ 
+ 	wl_array_release(&vertices);
+ 	wl_array_release(&vtxcnt);
++	return true;
+ }
+ 
+ static int
+@@ -2241,11 +2254,52 @@ ensure_surface_buffer_is_ready(struct vu
+ }
+ 
+ static void
++paint_node_surface_opaque(struct weston_paint_node *pnode, pixman_region32_t *surface_opaque)
++{
++	if (pnode->is_fully_opaque) {
++		pixman_region32_init_rect(surface_opaque, 0, 0,
++					  pnode->surface->width,
++					  pnode->surface->height);
++	} else {
++		pixman_region32_init(surface_opaque);
++		pixman_region32_copy(surface_opaque, &pnode->surface->opaque);
++	}
++
++	if (pnode->view->geometry.scissor_enabled)
++		pixman_region32_intersect(surface_opaque,
++					  surface_opaque,
++					  &pnode->view->geometry.scissor);
++}
++
++static void
++add_opaque_pixels(struct weston_paint_node *pnode, pixman_region32_t *region,
++		  pixman_region32_t *surface_opaque, pixman_region32_t *pixels)
++{
++	const struct weston_matrix *matrix = &pnode->view->transform.matrix;
++	const float x = matrix->M.col[3].x, y = matrix->M.col[3].y;
++	pixman_region32_t opaque;
++
++	if (pnode->alpha != 1.0f || !pnode->simple_transform ||
++	    (matrix->type & ~WESTON_MATRIX_TRANSFORM_TRANSLATE) ||
++	    x != floorf(x) || fabsf(x) > VULKAN_REDRAW_MAX_POSITION ||
++	    y != floorf(y) || fabsf(y) > VULKAN_REDRAW_MAX_POSITION)
++		return;
++
++	pixman_region32_init(&opaque);
++	pixman_region32_copy(&opaque, surface_opaque);
++	pixman_region32_translate(&opaque, x, y);
++	pixman_region32_intersect(&opaque, &opaque, region);
++	pixman_region32_union(pixels, pixels, &opaque);
++	pixman_region32_fini(&opaque);
++}
++
++static bool
+ draw_paint_node(struct weston_paint_node *pnode,
+ 		pixman_region32_t *damage, /* in global coordinates */
+ 		struct vulkan_renderer_frame *fr)
+ {
+ 	struct vulkan_renderer *vr = get_renderer(pnode->surface->compositor);
++	struct vulkan_output_state *vo = get_output_state(pnode->output);
+ 	struct vulkan_surface_state *vs = get_surface_state(pnode->surface);
+ 	struct vulkan_buffer_state *vb = vs ? vs->buffer : NULL;
+ 	struct weston_buffer *buffer = vs ? vs->buffer_ref.buffer : NULL;
+@@ -2257,22 +2311,24 @@ draw_paint_node(struct weston_paint_node
+ 	pixman_region32_t surface_blend;
+ 	struct vulkan_pipeline_config pconf;
+ 	struct vulkan_pipeline *pipeline;
++	bool drawn = false;
+ 
+ 	if (!vb || (vb->pipeline_variant == PIPELINE_VARIANT_NONE &&
+ 		    !buffer->direct_display))
+-		return;
++		return false;
+ #ifdef HAVE_PIE_IOSURFACE
+ 	if (iosurface_dropped(vs))
+-		return;
++		return false;
+ #endif
+ 	if (vr->frame_failed)
+-		return;
++		return false;
+ 
+ 	pixman_region32_init(&repaint);
+-	pixman_region32_intersect(&repaint, &pnode->visible, damage);
++	drawn = pixman_region32_intersect(&repaint, &pnode->visible, damage);
+ 
+ 	if (!pixman_region32_not_empty(&repaint))
+ 		goto out;
++	drawn = false;
+ 
+ 	if (vb->texture.image_view && vb->texture_mark != vr->texture_mark) {
+ 		defer_region(pnode->output, &repaint);
+@@ -2327,19 +2383,7 @@ draw_paint_node(struct weston_paint_node
+ 		goto out;
+ 	}
+ 
+-	if (pnode->is_fully_opaque) {
+-		pixman_region32_init_rect(&surface_opaque, 0, 0,
+-					  pnode->surface->width,
+-					  pnode->surface->height);
+-	} else {
+-		pixman_region32_init(&surface_opaque);
+-		pixman_region32_copy(&surface_opaque, &pnode->surface->opaque);
+-	}
+-
+-	if (pnode->view->geometry.scissor_enabled)
+-		pixman_region32_intersect(&surface_opaque,
+-					  &surface_opaque,
+-					  &pnode->view->geometry.scissor);
++	paint_node_surface_opaque(pnode, &surface_opaque);
+ 
+ 	/* blended region is whole surface minus opaque region: */
+ 	pixman_region32_init_rect(&surface_blend, 0, 0,
+@@ -2347,8 +2391,8 @@ draw_paint_node(struct weston_paint_node
+ 	if (pnode->view->geometry.scissor_enabled)
+ 		pixman_region32_intersect(&surface_blend, &surface_blend,
+ 					  &pnode->view->geometry.scissor);
+-	pixman_region32_subtract(&surface_blend, &surface_blend,
+-				 &surface_opaque);
++	drawn = pixman_region32_subtract(&surface_blend, &surface_blend,
++					 &surface_opaque);
+ 
+ 	if (pixman_region32_not_empty(&surface_opaque)) {
+ 		struct vulkan_pipeline_config alt = pconf;
+@@ -2358,13 +2402,17 @@ draw_paint_node(struct weston_paint_node
+ 
+ 		alt.req.blend = (pnode->alpha < 1.0);
+ 
+-		repaint_region(vr, pnode, &repaint, &surface_opaque, &alt, fr);
++		if (!repaint_region(vr, pnode, &repaint, &surface_opaque, &alt, fr))
++			drawn = false;
++		else if (vo->redraw && !alt.req.blend)
++			add_opaque_pixels(pnode, &repaint, &surface_opaque, &vo->redraw_drawn);
+ 		vs->used_in_output_repaint = true;
+ 	}
+ 
+ 	pconf.req.blend = true;
+ 	if (pixman_region32_not_empty(&surface_blend)) {
+-		repaint_region(vr, pnode, &repaint, &surface_blend, &pconf, fr);
++		if (!repaint_region(vr, pnode, &repaint, &surface_blend, &pconf, fr))
++			drawn = false;
+ 		vs->used_in_output_repaint = true;
+ 	}
+ 
+@@ -2373,18 +2421,24 @@ draw_paint_node(struct weston_paint_node
+ 
+ out:
+ 	pixman_region32_fini(&repaint);
++
++	return drawn;
+ }
+ 
+ static void
+ repaint_views(struct weston_output *output, pixman_region32_t *damage,
+ 	      struct vulkan_renderer_frame *fr)
+ {
++	struct vulkan_output_state *vo = get_output_state(output);
+ 	struct weston_paint_node *pnode;
+ 
++	vo->redraw_incomplete = false;
+ 	wl_list_for_each_reverse(pnode, &output->paint_node_z_order_list,
+ 				 z_order_link) {
+-		if (pnode->plane == &output->primary_plane)
+-			draw_paint_node(pnode, damage, fr);
++		if (pnode->plane == &output->primary_plane &&
++		    !draw_paint_node(pnode, damage, fr) &&
++		    pixman_region32_not_empty(&pnode->visible))
++			vo->redraw_incomplete = true;
+ 	}
+ }
+ 
+@@ -3256,6 +3310,104 @@ mark_frame_textures(struct vulkan_render
+ 				 output->name, skipped, vr->frame_texture_limit);
+ }
+ 
++static bool
++region_covers_output(struct weston_output *output, pixman_region32_t *pixels)
++{
++	pixman_region32_t rest;
++	bool covers;
++
++	pixman_region32_init(&rest);
++	covers = pixman_region32_subtract(&rest, &output->region, pixels) &&
++		 !pixman_region32_not_empty(&rest);
++	pixman_region32_fini(&rest);
++
++	return covers;
++}
++
++static uint64_t
++region_pixels(pixman_region32_t *region)
++{
++	uint64_t pixels = 0;
++	pixman_box32_t *boxes;
++	int n;
++
++	boxes = pixman_region32_rectangles(region, &n);
++	for (int i = 0; i < n; i++)
++		pixels += (uint64_t)(boxes[i].x2 - boxes[i].x1) * (boxes[i].y2 - boxes[i].y1);
++
++	return pixels;
++}
++
++static bool
++output_fills_framebuffer(struct weston_output *output)
++{
++	const struct vulkan_output_state *vo = get_output_state(output);
++	int32_t width = output->width * output->current_scale;
++	int32_t height = output->height * output->current_scale;
++
++	if (output->transform & WL_OUTPUT_TRANSFORM_90) {
++		int32_t swap = width;
++
++		width = height;
++		height = swap;
++	}
++
++	return vo->area.x == 0 && vo->area.y == 0 &&
++	       vo->area.width == vo->fb_size.width && vo->area.height == vo->fb_size.height &&
++	       width == vo->fb_size.width && height == vo->fb_size.height;
++}
++
++static bool
++redraw_saves_time(struct weston_output *output, struct vulkan_renderbuffer *rb)
++{
++	struct vulkan_output_state *vo = get_output_state(output);
++	const uint64_t limit = (uint64_t)output->width * output->height / VULKAN_REDRAW_EXTRA_DIVISOR;
++	struct weston_paint_node *pnode;
++	struct vulkan_surface_state *vs;
++	pixman_region32_t undamaged, extra, opaque;
++	uint64_t pixels = 0;
++	bool saves;
++
++	if (rb->buffer || output_has_borders(output) || !output_fills_framebuffer(output) ||
++	    fabs(output->pos.c.x) > VULKAN_REDRAW_MAX_POSITION ||
++	    fabs(output->pos.c.y) > VULKAN_REDRAW_MAX_POSITION ||
++	    pixman_region32_not_empty(&vo->deferred_last))
++		return false;
++
++	pixman_region32_init(&undamaged);
++	pixman_region32_init(&extra);
++	pixman_region32_clear(&vo->redraw_drawn);
++	saves = pixman_region32_subtract(&undamaged, &output->region, &rb->damage) &&
++		region_pixels(&undamaged) <= limit;
++
++	wl_list_for_each(pnode, &output->paint_node_z_order_list, z_order_link) {
++		if (!saves)
++			break;
++		if (pnode->plane != &output->primary_plane)
++			continue;
++		saves = pixman_region32_intersect(&extra, &pnode->visible, &undamaged);
++		if (!pixman_region32_not_empty(&pnode->visible))
++			continue;
++		pixels += region_pixels(&extra);
++		vs = get_surface_state(pnode->surface);
++		saves = saves && pixels <= limit && vs && vs->buffer && pnode->surf_xform_valid;
++#ifdef HAVE_PIE_IOSURFACE
++		saves = saves && !iosurface_dropped(vs);
++#endif
++		if (!saves)
++			break;
++		paint_node_surface_opaque(pnode, &opaque);
++		add_opaque_pixels(pnode, &pnode->visible, &opaque, &vo->redraw_drawn);
++		pixman_region32_fini(&opaque);
++	}
++	saves = saves && region_covers_output(output, &vo->redraw_drawn);
++
++	pixman_region32_fini(&extra);
++	pixman_region32_fini(&undamaged);
++
++	return saves;
++}
++
+ static void
+ repaint_failed(struct vulkan_renderer *vr, struct weston_output *output)
+ {
+@@ -3372,6 +3524,16 @@ vulkan_renderer_repaint_output(struct we
+ 	assert(rb && im);
+ 
+ 	vulkan_renderer_update_renderbuffers(output, output_damage);
++	vo->redraw = redraw_saves_time(output, rb);
++	if (vo->redraw) {
++		pixman_region32_fini(&vo->redraw_damage);
++		vo->redraw_damage = rb->damage;
++		pixman_region32_init_with_extents(&rb->damage,
++						  pixman_region32_extents(&output->region));
++	}
++
++record:
++	pixman_region32_clear(&vo->redraw_drawn);
+ 	pixman_region32_clear(&vo->deferred);
+ 
+ #ifdef HAVE_PIE_IOSURFACE
+@@ -3423,7 +3585,6 @@ vulkan_renderer_repaint_output(struct we
+ 					VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+ 					0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+ 					VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
+-		rb->iosurface_rendered = true;
+ 	}
+ #endif
+ 
+@@ -3438,12 +3599,26 @@ vulkan_renderer_repaint_output(struct we
+ 	};
+ 	const VkRenderPassBeginInfo renderpass_begin_info = {
+ 		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+-		.renderPass = vo->renderpass,
++		.renderPass = vo->redraw ? vo->redraw_renderpass : vo->renderpass,
+ 		.framebuffer = framebuffer,
+ 		.renderArea = render_area,
+ 	};
+ 	vkCmdBeginRenderPass(cmd_buffer, &renderpass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (rb->iosurface && !rb->iosurface_rendered && !vo->redraw) {
++		const VkClearAttachment clear_attachment = {
++			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++			.clearValue.color.float32 = { 0.0f, 0.0f, 0.0f, 1.0f },
++		};
++		const VkClearRect clear_rect = {
++			.rect = render_area,
++			.layerCount = 1,
++		};
++		vkCmdClearAttachments(cmd_buffer, 1, &clear_attachment, 1, &clear_rect);
++	}
++#endif
++
+ 	const VkViewport viewport = {
+ 		.x = vo->area.x,
+ 		.y = vo->area.y,
+@@ -3460,6 +3635,25 @@ vulkan_renderer_repaint_output(struct we
+ 
+ 	repaint_views(output, &rb->damage, fr);
+ 
++	if (vo->redraw && !vr->frame_failed &&
++	    (vo->redraw_incomplete || !region_covers_output(output, &vo->redraw_drawn))) {
++		vkCmdEndRenderPass(cmd_buffer);
++		result = vkEndCommandBuffer(cmd_buffer);
++		if (result != VK_SUCCESS) {
++			vr->frame_result = result;
++			repaint_failed(vr, output);
++			return;
++		}
++		reset_vertex_buffers(vr, fr);
++		reset_descriptor_pool(vr, fr);
++		vr->frame_fans = 0;
++		pixman_region32_fini(&rb->damage);
++		rb->damage = vo->redraw_damage;
++		pixman_region32_init(&vo->redraw_damage);
++		vo->redraw = false;
++		goto record;
++	}
++
+ 	draw_output_borders(output, rb->border_status, cmd_buffer, fr);
+ 
+ 	wl_signal_emit(&output->frame_signal, output_damage);
+@@ -3572,6 +3766,7 @@ vulkan_renderer_repaint_output(struct we
+ 	if (vo->output_type != VULKAN_OUTPUT_SWAPCHAIN) {
+ 		vr->render_submitted = render_point;
+ 		rb->render_point = render_point;
++		rb->iosurface_rendered = true;
+ 	}
+ #endif
+ 
+@@ -5383,6 +5578,8 @@ vulkan_renderer_create_output_state(stru
+ 	wl_list_init(&vo->renderbuffer_list);
+ 	pixman_region32_init(&vo->deferred);
+ 	pixman_region32_init(&vo->deferred_last);
++	pixman_region32_init(&vo->redraw_damage);
++	pixman_region32_init(&vo->redraw_drawn);
+ 	vo->deferred_timer =
+ 		wl_event_loop_add_timer(wl_display_get_event_loop(output->compositor->wl_display),
+ 					deferred_repaint, output);
+@@ -5459,17 +5656,17 @@ vulkan_renderer_create_output_frames(str
+ }
+ 
+ static int
+-create_renderpass(struct weston_output *output, VkFormat format, VkImageLayout attachment_layout)
++create_renderpass(struct weston_output *output, VkFormat format, VkImageLayout attachment_layout,
++		  VkAttachmentLoadOp load_op, VkRenderPass *renderpass)
+ {
+ 	struct weston_compositor *ec = output->compositor;
+ 	struct vulkan_renderer *vr = get_renderer(ec);
+-	struct vulkan_output_state *vo = get_output_state(output);
+ 	VkResult result;
+ 
+ 	const VkAttachmentDescription attachment_description = {
+ 		.format = format,
+ 		.samples = VK_SAMPLE_COUNT_1_BIT,
+-		.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
++		.loadOp = load_op,
+ 		.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+ 		.initialLayout = attachment_layout,
+ 		.finalLayout = attachment_layout,
+@@ -5502,9 +5699,9 @@ create_renderpass(struct weston_output *
+ 		.pDependencies = &subpass_dependency,
+ 	};
+ 
+-	result = vkCreateRenderPass(vr->dev, &renderpass_create_info, NULL, &vo->renderpass);
++	result = vkCreateRenderPass(vr->dev, &renderpass_create_info, NULL, renderpass);
+ 	if (result != VK_SUCCESS) {
+-		vo->renderpass = VK_NULL_HANDLE;
++		*renderpass = VK_NULL_HANDLE;
+ 		vulkan_ok(vr, result, "creating a render pass");
+ 		return -1;
+ 	}
+@@ -5513,6 +5710,19 @@ create_renderpass(struct weston_output *
+ }
+ 
+ static int
++create_renderpasses(struct weston_output *output, VkFormat format, VkImageLayout attachment_layout)
++{
++	struct vulkan_output_state *vo = get_output_state(output);
++
++	if (create_renderpass(output, format, attachment_layout, VK_ATTACHMENT_LOAD_OP_LOAD,
++			      &vo->renderpass) < 0)
++		return -1;
++
++	return create_renderpass(output, format, attachment_layout, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++				 &vo->redraw_renderpass);
++}
++
++static int
+ vulkan_renderer_output_surface_create(struct weston_output *output,
+ 				      const struct vulkan_renderer_surface_options *options)
+ {
+@@ -5529,7 +5739,7 @@ vulkan_renderer_output_surface_create(st
+ 	vo->output_type = VULKAN_OUTPUT_SWAPCHAIN;
+ 	vo->pixel_format = pixel_format;
+ 
+-	create_renderpass(output, pixel_format->vulkan_format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
++	create_renderpasses(output, pixel_format->vulkan_format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+ 	vulkan_renderer_output_window_create_swapchain(output, options);
+ 
+ 	weston_output_update_capture_info(output,
+@@ -5573,7 +5783,7 @@ vulkan_renderer_output_surfaceless_creat
+ 	vo->output_type = VULKAN_OUTPUT_HEADLESS;
+ 	vo->pixel_format = pixel_format;
+ 
+-	if (create_renderpass(output, format, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) < 0 ||
++	if (create_renderpasses(output, format, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) < 0 ||
+ 	    vulkan_renderer_create_output_frames(output, fb_size, area, MAX_CONCURRENT_FRAMES) < 0) {
+ 		vo->num_frames = MAX_CONCURRENT_FRAMES;
+ 		vulkan_renderer_output_destroy(output);

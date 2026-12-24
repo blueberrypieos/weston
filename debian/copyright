@@ -956,6 +956,7 @@ Copyright: 2010-2012 Intel Corporation
 License: MIT
 
 Files: debian/patches/0009-desktop-switcher.patch
+ debian/patches/0031-missing-focus.patch
 Copyright: 2010-2012 Intel Corporation
  2011-2012 Collabora, Ltd.
  2013 Raspberry Pi Foundation
@@ -994,6 +995,7 @@ Files: debian/patches/0015-gamepad.patch
 Copyright: 2010-2012 Intel Corporation
  2011-2012 Collabora, Ltd.
  2013 Raspberry Pi Foundation
+ 2011-2012, 2020 Collabora, Ltd.
  2013 Intel Corporation
  2017-2018 Collabora, Ltd.
  2017-2018 General Electric Company
@@ -1008,6 +1010,7 @@ License: MIT
 
 Files: debian/patches/0018-vulkan-pie-guards.patch
  debian/patches/0022-vulkan-shm-pitch.patch
+ debian/patches/0029-vulkan-redraw.patch
 Copyright: 2025 Erico Nunes
  2012 Intel Corporation
  2015, 2019, 2021 Collabora, Ltd.
@@ -1016,6 +1019,7 @@ Copyright: 2025 Erico Nunes
 License: MIT
 
 Files: debian/patches/0019-vulkan-frame-uniforms.patch
+ debian/patches/0027-vulkan-timeline.patch
 Copyright: 2025 Erico Nunes
  2019 Collabora, Ltd.
  2019 Harish Krupo
@@ -1080,6 +1084,51 @@ License: MIT
 
 Files: debian/patches/0025-shutdown-animations.patch
 Copyright: 2011 Intel Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0026-iosurface-acquire.patch
+Copyright: 2008-2011 Kristian Høgsberg
+ 2012, 2017, 2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+ 2010-2011 Intel Corporation
+ 2012-2018, 2021 Collabora, Ltd.
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0028-tiled-buffers.patch
+Copyright: 2008-2011 Kristian Høgsberg
+ 2012, 2017, 2018, 2021 Collabora, Ltd.
+ 2017, 2018 General Electric Company
+ 2010-2011 Intel Corporation
+ 2012-2018, 2022-2025 Collabora, Ltd.
+ 2010-2011 Benjamin Franzke
+ 2013 Jason Ekstrand
+ 2025 Erico Nunes
+ 2012 Intel Corporation
+ 2015, 2019, 2021 Collabora, Ltd.
+ 2016 NVIDIA Corporation
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0030-repaint-window.patch
+Copyright: 2010-2011 Intel Corporation
+ 2008-2011 Kristian Høgsberg
+ 2012-2018, 2022-2025 Collabora, Ltd.
+ 2010-2011 Benjamin Franzke
+ 2013 Jason Ekstrand
+ 2017, 2018 General Electric Company
+ 2008-2012 Kristian Høgsberg
+ 2010-2012 Intel Corporation
+ 2011-2012 Collabora, Ltd.
+ 2010 Red Hat <mjg@redhat.com>
+ 2026 The Blueberry Pie OS Authors
+License: MIT
+
+Files: debian/patches/0032-removed-device-grab.patch
+Copyright: 2013 Intel Corporation
+ 2017-2018 Collabora, Ltd.
+ 2017-2018 General Electric Company
  2026 The Blueberry Pie OS Authors
 License: MIT
 

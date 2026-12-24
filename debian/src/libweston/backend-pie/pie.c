@@ -42,6 +42,7 @@
 #include "frame-queue.h"
 #include "import-cache.h"
 #include "offer-placement.h"
+#include "scanout-offer.h"
 #include "copy-display.h"
 #include "resource-probe.h"
 #include "buffer-use.h"
@@ -148,6 +149,7 @@ struct pie_backend {
 	unsigned first_event, event_count;
 	const char *lost;
 	bool owned, dead, input_ready, shutting_down, needs_probe, event_check_registered;
+	bool tiled_only;
 };
 union pie_reply {
 	struct gpud_display_reply base;
@@ -1062,7 +1064,13 @@ pie_node_state(struct pie_output *o, struct weston_paint_node *node,
 	if (state->dst_x < 0 || state->dst_y < 0 ||
 	    (uint64_t)state->dst_x + state->dst_w > (unsigned)o->mode->base.width ||
 	    (uint64_t)state->dst_y + state->dst_h > (unsigned)o->mode->base.height) return false;
-	return pie_display_plane_supports(plane, o->head->info.id, ib->format, ib->modifier, state);
+	uint64_t modifier = ib->modifier;
+	if (!require_scanout) {
+		unsigned count;
+		const struct pie_iosurface_format_modifier *advertised = pie_iosurface_advertised_pairs(&count);
+		if (!pie_scanout_modifier(plane, ib->format, advertised, count, &modifier)) return false;
+	}
+	return pie_display_plane_supports(plane, o->head->info.id, ib->format, modifier, state);
 }
 
 static struct weston_paint_node *
@@ -1127,11 +1135,13 @@ pie_feedback(struct pie_output *output, struct weston_paint_node *candidate)
 {
 	struct weston_paint_node *pnode;
 	struct pie_iosurface_feedback *fb;
-	struct pie_iosurface_format_modifier pairs[3];
-	uint32_t formats[] = { DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_RGB565 };
+	struct pie_iosurface_format_modifier pairs[GPUD_DISPLAY_MAX_FORMATS];
+	const struct pie_iosurface_format_modifier *advertised;
 	uint64_t now = pie_now(), free_bytes, largest, bytes;
 	bool good, pool;
-	unsigned int i, n, old;
+	unsigned int n, count, old;
+
+	advertised = pie_iosurface_advertised_pairs(&count);
 
 	wl_list_for_each(pnode, &output->base.paint_node_z_order_list, z_order_link) {
 		struct weston_surface *surface = pnode->surface;
@@ -1140,7 +1150,8 @@ pie_feedback(struct pie_output *output, struct weston_paint_node *candidate)
 			continue;
 		const struct gpud_display_plane *plane = pie_feedback_plane(output, pnode, candidate);
 		bool held = pie_offer_held(fb->backoff_until, now);
-		good = plane && !held && !fb->latched && !(output->backend->capabilities & GPUD_DISPLAY_CAP_COPY);
+		good = plane && !held && !fb->latched && !output->backend->tiled_only &&
+			!(output->backend->capabilities & GPUD_DISPLAY_CAP_COPY);
 		fb->commits[fb->commit_head] = surface->iosurface_commit_serial;
 		fb->commit_head = (fb->commit_head + 1) % ARRAY_LENGTH(fb->commits);
 		if (fb->commit_count < ARRAY_LENGTH(fb->commits))
@@ -1158,22 +1169,12 @@ pie_feedback(struct pie_output *output, struct weston_paint_node *candidate)
 					good = false;
 			}
 		}
-		if (good == pie_iosurface_feedback_offered(fb)) {
-			fb->pending = 0;
+		n = good ? pie_scanout_pairs(plane, advertised, count, pairs) : 0;
+		if (!pie_offer_due(&fb->pending, &fb->pending_since, good,
+				   pie_iosurface_feedback_offered(fb) &&
+				   (!good || pie_pairs_equal(pairs, n, fb->scanout_pairs, fb->scanout_count)),
+				   fb->latched || held, now))
 			continue;
-		}
-		if (fb->pending != (good ? 1 : -1)) {
-			fb->pending = good ? 1 : -1;
-			fb->pending_since = now;
-		}
-		if (!fb->latched && !held && now - fb->pending_since < (good ? 2000000000ULL : 500000000ULL))
-			continue;
-		n = 0;
-		if (good)
-			for (i = 0; i < ARRAY_LENGTH(formats); i++)
-				if (pie_display_format_supported(plane, formats[i], DRM_FORMAT_MOD_LINEAR) &&
-				    pie_iosurface_pair_advertised(formats[i], DRM_FORMAT_MOD_LINEAR))
-					pairs[n++] = (struct pie_iosurface_format_modifier){ formats[i], DRM_FORMAT_MOD_LINEAR };
 		pie_iosurface_feedback_send(surface, pairs, n);
 		pie_iosurface_feedback_note(surface, "%s on %s", n ? "scanout offered" : "composition required", output->base.name);
 		weston_log_scope_printf(output->backend->log, "pie: %s: wl_surface@%u %s%.16s\n", output->base.name,
@@ -2439,6 +2440,19 @@ pie_init_renderer(struct pie_backend *b, enum weston_renderer_type renderer, boo
 	return weston_compositor_init_renderer(b->compositor, WESTON_RENDERER_PIXMAN, NULL);
 }
 
+static void
+pie_init_buffers(struct pie_backend *b)
+{
+	enum weston_iosurface_buffers wanted = b->compositor->iosurface_buffers;
+	unsigned count;
+	const struct pie_iosurface_format_modifier *pairs = pie_iosurface_advertised_pairs(&count);
+	bool tiled = pie_pairs_tiled(pairs, count);
+	b->tiled_only = tiled && wanted == WESTON_IOSURFACE_BUFFERS_TILED;
+	weston_log("pie: client buffers: %s%s\n", b->tiled_only ? "tiled" : tiled ? "auto" : "linear",
+		tiled || wanted == WESTON_IOSURFACE_BUFFERS_LINEAR ? "" :
+		", since the renderer reads no tiled buffers");
+}
+
 WL_EXPORT int
 weston_backend_init(struct weston_compositor *compositor, struct weston_backend_config *config)
 {
@@ -2478,6 +2492,7 @@ weston_backend_init(struct weston_compositor *compositor, struct weston_backend_
 	struct weston_pie_backend_config *pie_config = (struct weston_pie_backend_config *)config;
 	if (pie_start(b) < 0 || pie_init_renderer(b, pie_config->renderer, &pie_config->vulkan_failed) < 0) goto fail;
 	if (pie_vulkan(b)) compositor->renderer->handle_device_lost = pie_device_lost;
+	pie_init_buffers(b);
 	b->udev = udev_new();
 	if (!b->udev) goto fail;
 	compositor->launcher = weston_launcher_connect(compositor, "seat0", false);

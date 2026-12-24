@@ -62,6 +62,8 @@ struct weston_buffer;
 
 struct pie_iosurface_renderer {
 	uint64_t (*gpu_submitted)(void *data);
+	uint64_t (*tiled_size)(void *data, uint32_t format, uint64_t modifier,
+			       uint32_t width, uint32_t height, uint32_t pitch);
 	void *gpu_timeline;
 	uint32_t max_dimension;
 	void *data;
@@ -118,8 +120,8 @@ pie_iosurface_feedback_note(struct weston_surface *surface,
 			      const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
 
-bool
-pie_iosurface_pair_advertised(uint32_t format, uint64_t modifier);
+const struct pie_iosurface_format_modifier *
+pie_iosurface_advertised_pairs(unsigned int *count);
 
 int
 pie_iosurface_setup(struct weston_compositor *ec,

@@ -16,7 +16,7 @@ Last-Update: 2026-12-19
 @@ -26,6 +26,8 @@
   */
  /* Modified 2026-12-14: Declare repaint timing, animation cleanup and PIE button dispatch. */
- /* Modified 2026-12-17: Declare PIE gamepad focus and seat hooks. */
+ /* Modified 2026-12-24: Declare PIE gamepad focus and seat hooks. */
 +/* Modified 2026-12-18: Let renderers drop their buffer when a surface detaches it. */
 +/* Modified 2026-12-19: Let the backend handle renderer device loss. */
  

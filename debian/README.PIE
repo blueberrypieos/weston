@@ -61,6 +61,9 @@ Gamepad, keyboard and pointer events use milliseconds of the monotonic clock.
 Focus changes and queued events use the same clock in microseconds.
 This clock counts time spent asleep. Only time awake counts toward a MODE hold.
 The virtual pointer pauses while that app has a gamepad seat.
+During a pointer grab it also works for that app: in an open menu,
+while a window moves or resizes, and for drag and drop.
+It stays paused over an app that does not respond.
 Other apps can use the pointer in both windowed and fullscreen mode.
 Weston keeps MODE. On pads that use Select and Start for the switcher,
 Weston keeps the chord. It delivers both edges of a solo tap at release
@@ -143,7 +146,8 @@ The destination preserves the aspect ratio and is centred on the output.
 
 IOSurface limits
 
-Use an advertised DRM format and modifier pair. Weston first asks
+This section describes LINEAR buffers. Client buffer layouts describes
+tiled ones. Use an advertised DRM format and modifier pair. Weston first asks
 IOSurfacePIEGetDRMFormat for the format. For an unknown pixel format
 with a zero result, it tries the pixel format as a DRM fourcc, then
 its byte-swapped value. The first advertised format wins. The checked
@@ -209,10 +213,19 @@ Vulkan draws into the output IOSurfaces, which use the default cache mode.
 Each repaint signals the render timeline. Weston passes that point to the
 display service once the GPU queue has taken the repaint, and reuses an
 output IOSurface after the GPU completes it.
-Client IOSurfaces must be LINEAR ARGB8888, XRGB8888, ABGR8888 or
-XBGR8888, no larger than the size the log reports. PanVK samples them
-directly. V3DV copies each new commit into an optimal-tiling image before
-it draws. When the GPU can import an IOSurface neither way, Weston copies
+A repaint redraws the whole output when opaque surfaces cover it and the
+undamaged part has at most half as many pixels as the output. A pixel of the
+undamaged part counts once for each surface drawn there. The GPU then starts
+from undefined tiles. Other repaints load the old picture into the tiles and
+draw the damage. When a surface cannot be drawn in this repaint, Weston
+records the repaint again with the old picture. The first repaint of an
+output IOSurface that loads its picture starts from black.
+Client IOSurfaces must be ARGB8888, XRGB8888, ABGR8888 or XBGR8888, no
+larger than the size the log reports, in LINEAR or an advertised tiled
+layout. The GPU samples a tiled IOSurface directly. PanVK also samples
+LINEAR ones directly. V3DV copies each new commit of a LINEAR IOSurface
+into an optimal-tiling image before it draws. When the GPU can import a
+LINEAR IOSurface neither way, Weston copies
 the commit from the CPU, and retries a failed copy every second. Weston
 releases a client buffer after the GPU completes the frames that read it,
 also when the surface detaches it and when Weston exits. When the GPU does
@@ -241,6 +254,60 @@ when the login user owns it and each directory above it up to $HOME, and
 no other user can write to them. After two failures within a minute,
 pie-weston starts Weston with --renderer=pixman until the next boot, and
 says why on its standard error.
+
+GPU time of Weston for each frame in ms on a Pi 500+ at 1920x1080, median of
+three runs. The client is weston-simple-vulkan. It runs at 60 frames/s in
+each case. Without a redraw, Weston loads the old picture.
+
+| Window                       | LINEAR | Tiled | Tiled, redrawn |
+|------------------------------|--------|-------|----------------|
+| Maximized, opaque            |    7.7 |   4.9 |            2.7 |
+| Maximized, with alpha        |    8.5 |   5.8 |            3.2 |
+| 250x250, with alpha          |      - |   4.1 |              - |
+
+The same on a Pi 4 at 2560x1440, with the frames/s of the client in brackets.
+
+| Window                       | Tiled        | Tiled, redrawn |
+|------------------------------|--------------|----------------|
+| Maximized, opaque            |  11.5 (54.8) |     8.7 (57.2) |
+| Maximized, with alpha        |  16.0 (29.4) |    13.1 (38.0) |
+| 250x250, with alpha          |   7.4 (60.0) |              - |
+
+Repaint window
+
+Weston starts a repaint this many ms before the next frame of the display.
+The default is 15 on a Raspberry Pi and 12 on other boards. Weston reads the
+board from hw.model. Set repaint-window in the core section of weston.ini to
+change it. The log names the value in use. At most, the window is 1 ms
+shorter than a frame. A longer window gives the GPU more time. A client
+frame has to arrive that much earlier.
+
+Client buffer layouts
+
+Set pie-buffers in the core section of weston.ini to auto, tiled or
+linear. The default is auto. The log names the choice in use.
+
+| Value  | Layouts offered   | Scan-out offers                        |
+|--------|-------------------|----------------------------------------|
+| auto   | Tiled, then LINEAR| Surfaces that stay eligible for 2 s    |
+| tiled  | Tiled, then LINEAR| None                                   |
+| linear | LINEAR            | Surfaces that stay eligible for 2 s    |
+
+The tiled layout is BROADCOM_UIF on the Pi 4 and Pi 5. Weston offers it
+when the Vulkan renderer runs and the GPU samples it. With the pixman
+renderer, and on a GPU without this layout, every value acts as linear.
+
+In auto, a window gets tiled buffers. A surface that fits a display plane
+for 2 s is offered the pairs of that plane, and its client moves to
+scan-out buffers. A surface that stops fitting for 0.5 s loses the offer,
+and its client moves back to tiled buffers. A client that keeps its tiled
+buffers is composed. A surface that moves to a plane with other pairs is
+offered them after 2 s.
+
+A tiled IOSurface has one plane at offset zero and the exact pitch of the
+layout. Its allocation holds the layout and 64 bytes more, rounded up to a
+page, and at most 256 MiB. IOSurfacePIEGetDRMFormat has to know its pixel
+format. Other tiled IOSurfaces raise unsupported_format.
 
 Session upgrades
 

@@ -1,3 +1,27 @@
+weston (16.0.1+ds2-5) blueberry-pie-os; urgency=medium
+
+  * With the Vulkan renderer on the Pi 4 and Pi 5, offer clients tiled
+    buffers and sample them without a copy. A surface that fits a display
+    plane still gets scan-out buffers. Set pie-buffers in weston.ini to
+    auto, tiled or linear.
+  * With the Vulkan renderer, stop loading the old picture into the GPU
+    tiles when opaque surfaces cover the output and at most half of it is
+    undamaged.
+  * Offer the formats of the new plane when a surface moves to another
+    display plane.
+  * Set the default repaint window to 15 ms on the Raspberry Pi and to
+    12 ms on other boards. The default was 7 ms. The installed weston.ini
+    set 12 ms and now uses the default. A repaint-window in weston.ini
+    still applies.
+  * Keep the gamepad pointer and its buttons working in menus, while a
+    window moves or resizes, and during drag and drop.
+  * Check for a window under the pointer when Super+Alt and the wheel
+    change the opacity. Weston crashed.
+  * Restore the default grab when the last pointer, keyboard or touch
+    screen is removed while a menu is open.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 23 Dec 2026 22:00:00 +0000
+
 weston (16.0.1+ds2-4) blueberry-pie-os; urgency=medium
 
   * With kernel 12377.121.6+pie23 and later, gamepad events use the

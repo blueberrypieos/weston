@@ -13,6 +13,8 @@
 #define PIE_IOSURFACE_MAX_BYTES (256U * 1024 * 1024)
 #define PIE_IOSURFACE_ROW_ALIGNMENT 256U
 #define PIE_IOSURFACE_PAGE_ALIGNMENT 65536U
+#define PIE_IOSURFACE_TILED_READ_AHEAD 64U
+#define PIE_IOSURFACE_TILED_PAGE 4096U
 
 static inline uint64_t
 pie_iosurface_round_up(uint64_t size, uint64_t alignment)
@@ -72,6 +74,44 @@ pie_iosurface_layout_valid(IOSurfaceRef surface, size_t pixel_bytes)
 	    IOSurfaceGetElementHeightOfPlane(surface, 0) != 1 ||
 	    IOSurfaceGetBytesPerElementOfPlane(surface, 0) != pixel_bytes ||
 	    IOSurfaceGetBytesPerRowOfPlane(surface, 0) != pitch)
+		return false;
+	base = IOSurfaceGetBaseAddress(surface);
+	return base && IOSurfaceGetBaseAddressOfPlane(surface, 0) == base;
+}
+
+/*
+ * Check an IOSurface in a tiled layout. layout_bytes is the size of the
+ * layout for the pitch of the surface, or 0 when the pitch is wrong.
+ */
+static inline bool
+pie_iosurface_tiled_layout_valid(IOSurfaceRef surface, size_t pixel_bytes, uint64_t layout_bytes)
+{
+	size_t width = IOSurfaceGetWidth(surface);
+	size_t height = IOSurfaceGetHeight(surface);
+	size_t bytes = IOSurfaceGetAllocSize(surface);
+	size_t planes = IOSurfaceGetPlaneCount(surface);
+	void *base;
+
+	if (!width || width > PIE_IOSURFACE_MAX_DIMENSION ||
+	    !height || height > PIE_IOSURFACE_MAX_DIMENSION ||
+	    !pixel_bytes || IOSurfaceGetBytesPerElement(surface) != pixel_bytes ||
+	    IOSurfaceGetElementWidth(surface) != 1 ||
+	    IOSurfaceGetElementHeight(surface) != 1 ||
+	    !layout_bytes || layout_bytes > PIE_IOSURFACE_MAX_BYTES ||
+	    bytes > PIE_IOSURFACE_MAX_BYTES ||
+	    bytes < pie_iosurface_round_up(layout_bytes + PIE_IOSURFACE_TILED_READ_AHEAD,
+					   PIE_IOSURFACE_TILED_PAGE))
+		return false;
+
+	if (!planes)
+		return pie_iosurface_at_mapping_start(surface, bytes);
+	if (planes != 1 ||
+	    IOSurfaceGetWidthOfPlane(surface, 0) != width ||
+	    IOSurfaceGetHeightOfPlane(surface, 0) != height ||
+	    IOSurfaceGetElementWidthOfPlane(surface, 0) != 1 ||
+	    IOSurfaceGetElementHeightOfPlane(surface, 0) != 1 ||
+	    IOSurfaceGetBytesPerElementOfPlane(surface, 0) != pixel_bytes ||
+	    IOSurfaceGetBytesPerRowOfPlane(surface, 0) != IOSurfaceGetBytesPerRow(surface))
 		return false;
 	base = IOSurfaceGetBaseAddress(surface);
 	return base && IOSurfaceGetBaseAddressOfPlane(surface, 0) == base;

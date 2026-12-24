@@ -1,0 +1,46 @@
+Description: Check for a window under the pointer in the desktop shell
+ During drag and drop, or outside an open menu, the pointer has no focus.
+ Super+Alt and the wheel then read the surface of that focus, and Weston
+ crashes. The busy cursor does the same when the pointer leaves a window
+ for a place where nothing is shown. Check both before use.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-24
+---
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -24,6 +24,7 @@
+  */
+ /* Modified 2026-12-14: Handle output loss and configure gamepad window selection. */
+ /* Modified 2026-12-24: Restore and clear gamepad focus on keyboardless seats. Tell the gamepad code when a grab replaces another and which grab is the busy cursor. */
++/* Modified 2026-12-24: Check for a window under the pointer in the opacity binding and the busy cursor. */
+ 
+ #include "config.h"
+ 
+@@ -1323,7 +1324,8 @@
+ 
+ 	view = weston_compositor_pick_view(pointer->seat->compositor,
+ 					   pointer->pos);
+-	desktop_surface = weston_surface_get_desktop_surface(view->surface);
++	desktop_surface = view ?
++		weston_surface_get_desktop_surface(view->surface) : NULL;
+ 
+ 	if (!grab->shsurf || grab->shsurf->desktop_surface != desktop_surface) {
+ 		shell_grab_end(grab);
+@@ -3217,10 +3219,15 @@
+ {
+ 	float step = 0.005;
+ 	struct shell_surface *shsurf;
+-	struct weston_surface *focus = pointer->focus->surface;
++	struct weston_surface *focus;
+ 	struct weston_surface *surface;
+ 	float alpha;
+ 
++	if (pointer->focus == NULL)
++		return;
++
++	focus = pointer->focus->surface;
++
+ 	/* XXX: broken for windows containing sub-surfaces */
+ 	surface = weston_surface_get_main_surface(focus);
+ 	if (surface == NULL)

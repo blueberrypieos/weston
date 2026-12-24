@@ -1,0 +1,78 @@
+Description: Choose the default repaint window by the board model
+ Read hw.model. The default is 15 ms on a Raspberry Pi and 12 ms on other
+ boards. Describe both values in weston.ini(5).
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-23
+---
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -31,6 +31,7 @@
+ /* Modified 2026-12-18: Pass the pixman or Vulkan renderer choice to the PIE backend. Record
+  * Vulkan renderer failures and crashes for pie-weston. */
+ /* Modified 2026-12-22: Read the client buffer layouts to offer. */
++/* Modified 2026-12-23: Choose the default repaint window by the board model. */
+ 
+ #include "config.h"
+ 
+@@ -45,6 +46,7 @@
+ #include <strings.h>
+ #include <sys/utsname.h>
+ #include <sys/stat.h>
++#include <sys/sysctl.h>
+ #include <sys/wait.h>
+ #include <sys/socket.h>
+ #include <libinput.h>
+@@ -1193,6 +1195,23 @@ weston_parse_require_outputs(const char
+ 	return -1;
+ }
+ 
++#define REPAINT_WINDOW_MSEC 12
++#define REPAINT_WINDOW_RASPBERRY_PI_MSEC 15
++
++static int
++default_repaint_window(void)
++{
++	static const char raspberry_pi[] = "Raspberry Pi ";
++	char model[128] = "";
++	size_t size = sizeof(model) - 1;
++
++	if (sysctlbyname("hw.model", model, &size, NULL, 0) == 0 &&
++	    strncmp(model, raspberry_pi, sizeof(raspberry_pi) - 1) == 0)
++		return REPAINT_WINDOW_RASPBERRY_PI_MSEC;
++
++	return REPAINT_WINDOW_MSEC;
++}
++
+ static int
+ weston_compositor_init_config(struct weston_compositor *ec,
+ 			      struct weston_config *config)
+@@ -1232,6 +1251,7 @@ weston_compositor_init_config(struct wes
+ 
+ 	/* weston.ini [core] */
+ 	s = weston_config_get_section(config, "core", NULL, NULL);
++	ec->repaint_msec = default_repaint_window();
+ 	weston_config_section_get_int(s, "repaint-window", &repaint_msec,
+ 				      ec->repaint_msec);
+ 	if (repaint_msec < 1 || repaint_msec > 1000) {
+--- a/man/weston.ini.man
++++ b/man/weston.ini.man
+@@ -1,5 +1,6 @@
+ .\" shorthand for double quote that works everywhere.
+ .ds q \N'34'
++.\" Modified 2026-12-23: Describe the default repaint window of PIE.
+ .TH weston.ini 5 "2026-01-30" "Weston @version@"
+ .\"---------------------------------------------------------------------
+ .SH NAME
+@@ -135,8 +136,9 @@ window is used to control and reduce the
+ window is longer than the output refresh period, the repaint will be done
+ immediately when the previous repaint finishes, not processing client requests
+ in between. If the repaint window is too short, the compositor may miss the
+-target vertical blank, increasing output latency. The default value is 7
+-milliseconds. The allowed range is from 1 to 1000 milliseconds, but the
++target vertical blank, increasing output latency. The default value is 15
++milliseconds on a Raspberry Pi and 12 milliseconds on other boards.
++The allowed range is from 1 to 1000 milliseconds, but the
+ compositor will reduce large values to 1 millisecond less than the current
+ refresh rate.
+ .TP 7

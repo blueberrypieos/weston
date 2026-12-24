@@ -925,8 +925,25 @@ modifier_name(uint64_t modifier, char *buf, size_t size)
 	return buf;
 }
 
+static bool
+tiled_layout_valid(struct pie_iosurface *ios, IOSurfaceRef surface,
+		   uint32_t format, uint64_t modifier, size_t pixel_bytes)
+{
+	size_t width = IOSurfaceGetWidth(surface);
+	size_t height = IOSurfaceGetHeight(surface);
+	size_t pitch = IOSurfaceGetBytesPerRow(surface);
+
+	if (!ios->renderer.tiled_size || width > PIE_IOSURFACE_MAX_DIMENSION ||
+	    height > PIE_IOSURFACE_MAX_DIMENSION || pitch > INT32_MAX)
+		return false;
+	return pie_iosurface_tiled_layout_valid(surface, pixel_bytes,
+		ios->renderer.tiled_size(ios->renderer.data, format, modifier,
+					 width, height, pitch));
+}
+
 static uint32_t
-drm_format_for_iosurface(struct pie_iosurface *ios, IOSurfaceRef surface)
+drm_format_for_iosurface(struct pie_iosurface *ios, IOSurfaceRef surface,
+			 uint64_t modifier)
 {
 	const struct pixel_format_info *info;
 	OSType pf = IOSurfaceGetPixelFormat(surface);
@@ -943,10 +960,13 @@ drm_format_for_iosurface(struct pie_iosurface *ios, IOSurfaceRef surface)
 		return 0;
 
 	info = pixel_format_get_info(format);
-	if (!info || info->bpp % 8 ||
-	    !pie_iosurface_layout_valid(surface, info->bpp / 8))
+	if (!info || info->bpp % 8)
 		return 0;
-	return format;
+	if (modifier != DRM_FORMAT_MOD_LINEAR && pair_supported(ios, format, modifier))
+		return IOSurfacePIEGetDRMFormat(surface) == format &&
+		       tiled_layout_valid(ios, surface, format, modifier, info->bpp / 8) ?
+		       format : 0;
+	return pie_iosurface_layout_valid(surface, info->bpp / 8) ? format : 0;
 }
 
 static bool
@@ -1798,10 +1818,10 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 		return;
 	}
 
-	format = drm_format_for_iosurface(ios, surface);
+	modifier = IOSurfacePIEGetDRMModifier(surface);
+	format = drm_format_for_iosurface(ios, surface, modifier);
 	if (format && !renderer_fits(ios, surface))
 		format = 0;
-	modifier = IOSurfacePIEGetDRMModifier(surface);
 	why[0] = '\0';
 	if (!format) {
 		OSType pf = IOSurfaceGetPixelFormat(surface);
@@ -2094,10 +2114,11 @@ pie_iosurface_feedback_note(struct weston_surface *surface,
 		note);
 }
 
-WL_EXPORT bool
-pie_iosurface_pair_advertised(uint32_t format, uint64_t modifier)
+WL_EXPORT const struct pie_iosurface_format_modifier *
+pie_iosurface_advertised_pairs(unsigned int *count)
 {
-	return the_ios && pair_supported(the_ios, format, modifier);
+	*count = the_ios ? the_ios->pair_count : 0;
+	return the_ios ? the_ios->pairs : NULL;
 }
 
 static void
@@ -2439,6 +2460,29 @@ pie_iosurface_shutdown(struct weston_compositor *compositor)
 	ios_free(ios);
 }
 
+static void
+set_pairs(struct pie_iosurface *ios,
+	  const struct pie_iosurface_format_modifier *pairs, unsigned int count)
+{
+	free(ios->pairs);
+	ios->pairs = xcalloc(count ? count : 1, sizeof *pairs);
+	for (unsigned int i = 0; i < count; i++)
+		ios->pairs[i] = pairs[i];
+	ios->pair_count = count;
+
+	weston_log("iosurface: accepting IOSurface buffers via %s in %u formats\n",
+		   ios->service_name, ios->pair_count);
+	for (unsigned int i = 0; i < ios->pair_count; i++) {
+		char name[24];
+
+		weston_log_continue(STAMP_SPACE "%s %s\n",
+			pixel_format_get_info(ios->pairs[i].format) ?
+			pixel_format_get_info(ios->pairs[i].format)->drm_format_name :
+			"?", modifier_name(ios->pairs[i].modifier, name,
+					   sizeof name));
+	}
+}
+
 WL_EXPORT int
 pie_iosurface_setup(struct weston_compositor *ec,
 		      const struct pie_iosurface_format_modifier *pairs,
@@ -2448,8 +2492,11 @@ pie_iosurface_setup(struct weston_compositor *ec,
 	IOSurfaceTimelineRef probe;
 	kern_return_t cancel_kr;
 
-	if (the_ios)
+	if (the_ios) {
+		if (wl_list_empty(&the_ios->clients))
+			set_pairs(the_ios, pairs, count);
 		return 0;
+	}
 
 	probe = IOSurfaceTimelineCreate(0);
 	if (!probe) {
@@ -2467,10 +2514,6 @@ pie_iosurface_setup(struct weston_compositor *ec,
 	ios->compositor = ec;
 	ios->can_cancel = cancel_kr == KERN_SUCCESS;
 	ios->kq = -1;
-	ios->pairs = xcalloc(count ? count : 1, sizeof *pairs);
-	for (unsigned int i = 0; i < count; i++)
-		ios->pairs[i] = pairs[i];
-	ios->pair_count = count;
 	ios->poll_ms = POLL_MIN_MS;
 	wl_list_init(&ios->deferred_releases);
 	wl_list_init(&ios->holds);
@@ -2494,18 +2537,7 @@ pie_iosurface_setup(struct weston_compositor *ec,
 		goto err;
 
 	the_ios = ios;
-
-	weston_log("iosurface: accepting IOSurface buffers via %s in %u formats\n",
-		   ios->service_name, ios->pair_count);
-	for (unsigned int i = 0; i < ios->pair_count; i++) {
-		char name[24];
-
-		weston_log_continue(STAMP_SPACE "%s %s\n",
-			pixel_format_get_info(ios->pairs[i].format) ?
-			pixel_format_get_info(ios->pairs[i].format)->drm_format_name :
-			"?", modifier_name(ios->pairs[i].modifier, name,
-					   sizeof name));
-	}
+	set_pairs(ios, pairs, count);
 	return 0;
 
 err:

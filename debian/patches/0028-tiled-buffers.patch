@@ -1,0 +1,343 @@
+Description: Offer tiled client buffers with the Vulkan renderer
+ Read pie-buffers from the core section. Advertise BROADCOM_UIF before
+ LINEAR when the GPU samples it. Import a tiled IOSurface with its
+ modifier and sample it directly. Report the size of a tiled layout for
+ the check of a new buffer.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-22
+---
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -30,6 +30,7 @@
+ /* Modified 2026-12-14: Configure PIE displays, handle output retries and select Darwin clocks. */
+ /* Modified 2026-12-18: Pass the pixman or Vulkan renderer choice to the PIE backend. Record
+  * Vulkan renderer failures and crashes for pie-weston. */
++/* Modified 2026-12-22: Read the client buffer layouts to offer. */
+ 
+ #include "config.h"
+ 
+@@ -1269,6 +1270,20 @@ weston_compositor_init_config(struct wes
+ 		   ec->iosurface_scanout == WESTON_IOSURFACE_SCANOUT_ALWAYS ? "always" :
+ 		   "auto");
+ 
++	weston_config_section_get_string(s, "pie-buffers", &buf, "auto");
++	if (strcmp(buf, "auto") == 0) {
++		ec->iosurface_buffers = WESTON_IOSURFACE_BUFFERS_AUTO;
++	} else if (strcmp(buf, "tiled") == 0) {
++		ec->iosurface_buffers = WESTON_IOSURFACE_BUFFERS_TILED;
++	} else if (strcmp(buf, "linear") == 0) {
++		ec->iosurface_buffers = WESTON_IOSURFACE_BUFFERS_LINEAR;
++	} else {
++		weston_log("Invalid pie-buffers value in config: %s "
++			   "(auto, tiled or linear)\n", buf);
++		ec->iosurface_buffers = WESTON_IOSURFACE_BUFFERS_AUTO;
++	}
++	free(buf);
++
+ 	weston_config_section_get_uint(s, "placeholder-color",
+ 				       &ec->placeholder_color, 0x660000);
+ 
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -30,6 +30,7 @@
+ /* Modified 2026-12-20: Track failed IOSurface acquires and dropped attachments. */
+ /* Modified 2026-12-20: Store the offset of dropped attachments. */
+ /* Modified 2026-12-20: Track the last committed buffer size and deferred buffer geometry. */
++/* Modified 2026-12-22: Record the client buffer layouts to offer. */
+ 
+ #ifndef _WAYLAND_SYSTEM_COMPOSITOR_H_
+ #define _WAYLAND_SYSTEM_COMPOSITOR_H_
+@@ -115,6 +116,12 @@ enum weston_iosurface_scanout {
+ 	WESTON_IOSURFACE_SCANOUT_ALWAYS,
+ 	WESTON_IOSURFACE_SCANOUT_NEVER,
+ };
++
++enum weston_iosurface_buffers {
++	WESTON_IOSURFACE_BUFFERS_AUTO = 0,
++	WESTON_IOSURFACE_BUFFERS_TILED,
++	WESTON_IOSURFACE_BUFFERS_LINEAR,
++};
+ struct pie_timeline;
+ struct pie_iosurface_feedback;
+ struct weston_transaction_queue;
+@@ -1604,6 +1611,7 @@ struct weston_compositor {
+ 
+ 	int32_t repaint_msec_planes;
+ 	enum weston_iosurface_scanout iosurface_scanout;
++	enum weston_iosurface_buffers iosurface_buffers;
+ 	struct timespec last_repaint_start;
+ 
+ 	unsigned int activate_serial;
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -44,6 +44,7 @@
+ /* Modified 2026-12-19: Ask the backend about device loss before reporting a Vulkan failure. */
+ /* Modified 2026-12-20: Fail rejected and lost render points. Retry failed IOSurface copies. */
+ /* Modified 2026-12-20: Reuse pending IOSurface copies. */
++/* Modified 2026-12-22: Offer tiled client IOSurfaces and sample them directly. */
+ 
+ #include "config.h"
+ 
+@@ -4268,16 +4269,16 @@ vulkan_renderer_attach_solid(struct west
+ 
+ #ifdef HAVE_PIE_IOSURFACE
+ static VkResult
+-create_linear_image(struct vulkan_renderer *vr, VkFormat format,
+-		    uint32_t width, uint32_t height, uint32_t stride,
+-		    VkImageUsageFlags usage, VkImage *image)
++create_modifier_image(struct vulkan_renderer *vr, VkFormat format, uint64_t modifier,
++		      uint32_t width, uint32_t height, uint32_t stride,
++		      VkImageUsageFlags usage, VkImage *image)
+ {
+ 	const VkSubresourceLayout plane = {
+ 		.rowPitch = stride,
+ 	};
+ 	const VkImageDrmFormatModifierExplicitCreateInfoEXT layout = {
+ 		.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+-		.drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
++		.drmFormatModifier = modifier,
+ 		.drmFormatModifierPlaneCount = 1,
+ 		.pPlaneLayouts = &plane,
+ 	};
+@@ -4308,10 +4309,10 @@ import_iosurface(struct vulkan_renderer
+ 
+ 	*image = VK_NULL_HANDLE;
+ 	*memory = VK_NULL_HANDLE;
+-	if (create_linear_image(vr, format, IOSurfaceGetWidth(surface),
+-				IOSurfaceGetHeight(surface),
+-				IOSurfaceGetBytesPerRow(surface),
+-				usage, image) != VK_SUCCESS) {
++	if (create_modifier_image(vr, format, IOSurfacePIEGetDRMModifier(surface),
++				  IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
++				  IOSurfaceGetBytesPerRow(surface),
++				  usage, image) != VK_SUCCESS) {
+ 		*image = VK_NULL_HANDLE;
+ 		return false;
+ 	}
+@@ -4354,17 +4355,17 @@ fail:
+ 
+ static bool
+ iosurface_format_fits(struct vulkan_renderer *vr, VkFormat format,
+-		      VkImageTiling tiling, VkImageUsageFlags usage,
++		      VkImageTiling tiling, uint64_t modifier, VkImageUsageFlags usage,
+ 		      uint32_t width, uint32_t height)
+ {
+-	const VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier = {
++	const VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
+ 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+-		.drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
++		.drmFormatModifier = modifier,
+ 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+ 	};
+ 	const VkPhysicalDeviceImageFormatInfo2 info = {
+ 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+-		.pNext = tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? &modifier : NULL,
++		.pNext = tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? &modifier_info : NULL,
+ 		.format = format,
+ 		.type = VK_IMAGE_TYPE_2D,
+ 		.tiling = tiling,
+@@ -4383,22 +4384,29 @@ static bool
+ iosurface_format_supported(struct vulkan_renderer *vr, VkFormat format,
+ 			   VkImageTiling tiling, VkImageUsageFlags usage)
+ {
+-	return iosurface_format_fits(vr, format, tiling, usage, 1, 1);
++	return iosurface_format_fits(vr, format, tiling, DRM_FORMAT_MOD_LINEAR, usage, 1, 1);
++}
++
++static bool
++iosurface_samples(struct vulkan_renderer *vr, VkFormat format, uint64_t modifier,
++		  uint32_t width, uint32_t height)
++{
++	return iosurface_format_fits(vr, format, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++				     modifier, VK_IMAGE_USAGE_SAMPLED_BIT, width, height);
+ }
+ 
+ static bool
+ iosurface_samples_linear(struct vulkan_renderer *vr, VkFormat format,
+ 			 uint32_t width, uint32_t height)
+ {
+-	return iosurface_format_fits(vr, format, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+-				     VK_IMAGE_USAGE_SAMPLED_BIT, width, height);
++	return iosurface_samples(vr, format, DRM_FORMAT_MOD_LINEAR, width, height);
+ }
+ 
+ static bool
+ iosurface_uploads(struct vulkan_renderer *vr, VkFormat format,
+ 		  uint32_t width, uint32_t height)
+ {
+-	return iosurface_format_fits(vr, format, VK_IMAGE_TILING_OPTIMAL,
++	return iosurface_format_fits(vr, format, VK_IMAGE_TILING_OPTIMAL, DRM_FORMAT_MOD_LINEAR,
+ 				     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+ 				     VK_IMAGE_USAGE_SAMPLED_BIT, width, height);
+ }
+@@ -4408,6 +4416,7 @@ iosurface_copies_linear(struct vulkan_re
+ 			uint32_t width, uint32_t height)
+ {
+ 	return iosurface_format_fits(vr, format, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++				     DRM_FORMAT_MOD_LINEAR,
+ 				     VK_IMAGE_USAGE_TRANSFER_SRC_BIT, width, height) &&
+ 	       iosurface_uploads(vr, format, width, height);
+ }
+@@ -4457,10 +4466,10 @@ iosurface_copy_fits(struct vulkan_render
+ 	VkMemoryRequirements req;
+ 	VkImage image;
+ 
+-	if (create_linear_image(vr, format, IOSurfaceGetWidth(surface),
+-				IOSurfaceGetHeight(surface),
+-				IOSurfaceGetBytesPerRow(surface),
+-				VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &image) != VK_SUCCESS)
++	if (create_modifier_image(vr, format, DRM_FORMAT_MOD_LINEAR,
++				  IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
++				  IOSurfaceGetBytesPerRow(surface),
++				  VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &image) != VK_SUCCESS)
+ 		return true;
+ 
+ 	vkGetImageMemoryRequirements(vr->dev, image, &req);
+@@ -4561,14 +4570,15 @@ import_iosurface_buffer(struct vulkan_re
+ 	IOSurfaceRef surface = buffer->iosurface->iosurface;
+ 	VkFormat format = buffer->pixel_format->vulkan_format;
+ 	uint32_t width = buffer->width, height = buffer->height;
++	const bool linear = buffer->format_modifier == DRM_FORMAT_MOD_LINEAR;
+ 	const VkImageUsageFlags copy_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+ 	struct vulkan_buffer_state *vb;
+ 	VkResult result = VK_SUCCESS;
+ 	uint64_t bytes;
+ 
+ 	*waits = false;
+-	if (buffer->format_modifier != DRM_FORMAT_MOD_LINEAR ||
+-	    format == VK_FORMAT_UNDEFINED || buffer->pixel_format->bpp != 32)
++	if (format == VK_FORMAT_UNDEFINED || buffer->pixel_format->bpp != 32 ||
++	    (!linear && !iosurface_samples(vr, format, buffer->format_modifier, width, height)))
+ 		return NULL;
+ 
+ 	*waits = true;
+@@ -4579,10 +4589,13 @@ import_iosurface_buffer(struct vulkan_re
+ 	if (!vb)
+ 		return NULL;
+ 	vb->vr = vr;
+-	if (iosurface_samples_linear(vr, format, width, height) &&
++	if (iosurface_samples(vr, format, buffer->format_modifier, width, height) &&
+ 	    import_iosurface(vr, surface, format, VK_IMAGE_USAGE_SAMPLED_BIT,
+ 			     &vb->texture.image, &vb->texture.memory)) {
+ 		vb->iosurface_sampled = true;
++	} else if (!linear) {
++		free(vb);
++		return NULL;
+ 	} else if (iosurface_copies_linear(vr, format, width, height) &&
+ 		   iosurface_copy_fits(vr, surface, format) &&
+ 		   reserve_iosurface_bytes(vr, image_memory_size(vr, width, height, format,
+@@ -4750,12 +4763,54 @@ vulkan_renderer_attach_iosurface(struct
+ 	return true;
+ }
+ 
++static uint64_t
++iosurface_tiled_size(void *data, uint32_t format, uint64_t modifier,
++		     uint32_t width, uint32_t height, uint32_t pitch)
++{
++	struct vulkan_renderer *vr = data;
++	const struct pixel_format_info *info = pixel_format_get_info(format);
++	const VkImageDrmFormatModifierListCreateInfoEXT list = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++		.drmFormatModifierCount = 1,
++		.pDrmFormatModifiers = &modifier,
++	};
++	const VkImageSubresource plane = {
++		.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
++	};
++	VkSubresourceLayout layout;
++	VkImage image;
++
++	if (!info || !iosurface_samples(vr, info->vulkan_format, modifier, width, height))
++		return 0;
++
++	const VkImageCreateInfo image_info = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++		.pNext = &list,
++		.imageType = VK_IMAGE_TYPE_2D,
++		.format = info->vulkan_format,
++		.extent = { width, height, 1 },
++		.mipLevels = 1,
++		.arrayLayers = 1,
++		.samples = VK_SAMPLE_COUNT_1_BIT,
++		.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++		.usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	};
++	if (vkCreateImage(vr->dev, &image_info, NULL, &image) != VK_SUCCESS)
++		return 0;
++	vkGetImageSubresourceLayout(vr->dev, image, &plane, &layout);
++	vkDestroyImage(vr->dev, image, NULL);
++	return layout.offset == 0 && layout.rowPitch == pitch ? layout.size : 0;
++}
++
+ static void
+ setup_iosurface_clients(struct vulkan_renderer *vr)
+ {
+-	struct pie_iosurface_format_modifier pairs[8];
++	const struct pixel_format_info *infos[4];
++	struct pie_iosurface_format_modifier pairs[2 * ARRAY_LENGTH(infos)];
+ 	const IOSurfacePIEFormat *f;
+-	unsigned int n = 0, i;
++	unsigned int count = 0, n = 0, i;
+ 
+ 	for (size_t k = 0; (f = IOSurfacePIEFormatAtIndex(k)) != NULL; k++) {
+ 		const struct pixel_format_info *info;
+@@ -4775,19 +4830,28 @@ setup_iosurface_clients(struct vulkan_re
+ 		    (!iosurface_samples_linear(vr, info->vulkan_format, 1, 1) &&
+ 		     !iosurface_uploads(vr, info->vulkan_format, 1, 1)))
+ 			continue;
+-		for (i = 0; i < n && pairs[i].format != f->drmFormat; i++)
++		for (i = 0; i < count && infos[i] != info; i++)
+ 			;
+-		if (i == n && n < ARRAY_LENGTH(pairs)) {
++		if (i == count && count < ARRAY_LENGTH(infos)) {
+ 			weston_log("Vulkan: %s IOSurfaces %s\n", info->drm_format_name,
+ 				   iosurface_samples_linear(vr, info->vulkan_format, 1, 1) ?
+ 				   "are sampled directly" :
+ 				   iosurface_copies_linear(vr, info->vulkan_format, 1, 1) ?
+ 				   "are copied to optimal tiling" : "are uploaded from the CPU");
+-			pairs[n++] = (struct pie_iosurface_format_modifier) {
+-				f->drmFormat, DRM_FORMAT_MOD_LINEAR };
++			infos[count++] = info;
+ 		}
+ 	}
+ 
++	if (vr->compositor->iosurface_buffers != WESTON_IOSURFACE_BUFFERS_LINEAR)
++		for (i = 0; i < count; i++)
++			if (iosurface_samples(vr, infos[i]->vulkan_format,
++					      DRM_FORMAT_MOD_BROADCOM_UIF, 1, 1))
++				pairs[n++] = (struct pie_iosurface_format_modifier) {
++					infos[i]->format, DRM_FORMAT_MOD_BROADCOM_UIF };
++	for (i = 0; i < count; i++)
++		pairs[n++] = (struct pie_iosurface_format_modifier) {
++			infos[i]->format, DRM_FORMAT_MOD_LINEAR };
++
+ 	pie_iosurface_setup(vr->compositor, pairs, n);
+ }
+ 
+@@ -5547,10 +5611,11 @@ vulkan_renderer_iosurface_alloc_size(str
+ 	    width <= 0 || height <= 0)
+ 		return 0;
+ 
+-	if (create_linear_image(vr, pixel_format->vulkan_format, width, height, stride,
+-				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-				VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+-				&image) != VK_SUCCESS)
++	if (create_modifier_image(vr, pixel_format->vulkan_format, DRM_FORMAT_MOD_LINEAR,
++				  width, height, stride,
++				  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++				  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++				  &image) != VK_SUCCESS)
+ 		return 0;
+ 
+ 	vkGetImageMemoryRequirements(vr->dev, image, &req);
+@@ -5803,6 +5868,7 @@ vulkan_renderer_pie_init(struct vulkan_r
+ 	setup_iosurface_clients(vr);
+ 	pie_iosurface_set_renderer(&(const struct pie_iosurface_renderer) {
+ 		.gpu_submitted = iosurface_gpu_submitted,
++		.tiled_size = iosurface_tiled_size,
+ 		.gpu_timeline = (void *)vr->render_timeline,
+ 		.max_dimension = vr->iosurface_max_dimension,
+ 		.data = vr,
