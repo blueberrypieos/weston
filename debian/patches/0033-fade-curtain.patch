@@ -1,0 +1,29 @@
+Description: Ignore clicks on the fade curtain
+ A black curtain covers the screen while the shell starts, and while the
+ screen fades out and in. It was marked like the black background of a
+ full-screen window, with the shell in the place of the window. A click, a
+ touch, a pen or a gamepad button on the curtain then activated that window,
+ and Weston crashed. Leave the mark out, so that a click finds no window.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/desktop-shell/shell.c
++++ b/desktop-shell/shell.c
+@@ -25,6 +25,7 @@
+ /* Modified 2026-12-14: Handle output loss and configure gamepad window selection. */
+ /* Modified 2026-12-24: Restore and clear gamepad focus on keyboardless seats. Tell the gamepad code when a grab replaces another and which grab is the busy cursor. */
+ /* Modified 2026-12-24: Check for a window under the pointer in the opacity binding and the busy cursor. */
++/* Modified 2026-12-24: Ignore clicks on the fade curtain. */
+ 
+ #include "config.h"
+ 
+@@ -3733,8 +3734,6 @@
+ 	struct shell_output *shell_output;
+ 	struct weston_curtain_params curtain_params = {
+ 		.r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0,
+-		.surface_committed = black_surface_committed,
+-		.surface_private = shell,
+ 		.capture_input = true,
+ 		.label = xstrdup("desktop shell fade surface"),
+ 	};

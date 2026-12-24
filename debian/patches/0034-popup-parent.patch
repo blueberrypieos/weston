@@ -1,0 +1,250 @@
+Description: Place a menu in its window as soon as it is created
+ A menu was placed in its window at its own first commit. When the window
+ was committed before that, Weston read the place of the menu from a window
+ that was not set, and crashed. Qt draws the window in a thread of its own,
+ so this order happens by chance when a menu opens. Set the window and the
+ place of the menu when the menu is created, and when a window gets another
+ view.
+ .
+ A menu also kept a pointer to its window after the window was destroyed. A
+ later commit, grab or reposition of the menu read freed memory. Look the
+ window up at each use. A menu whose window is gone stays hidden, and its grab
+ is refused. A new menu for a destroyed window is a protocol error.
+ .
+ A menu that opens from another menu that is not shown yet was fitted to a
+ screen that is not there, and Weston crashed. Fit it to the screen of the
+ nearest window that is shown.
+ .
+ The input panel and the kiosk shell read and set the place of a menu as if it
+ were a window, and Weston stopped. Place the input panel at the text cursor
+ of a menu too. Move a menu only with its window.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/libweston/desktop/surface.c
++++ b/libweston/desktop/surface.c
+@@ -20,6 +20,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Place a popup view in its parent as soon as it is created. */
+ 
+ #include "config.h"
+ 
+@@ -412,8 +413,10 @@
+ 		}
+ 
+ 		child_view->parent = view;
++		weston_view_set_transform_parent(child_view->view, view->view);
+ 		wl_list_insert(view->children_list.prev,
+ 			       &child_view->children_link);
++		weston_desktop_surface_update_view_position(child);
+ 	}
+ 
+ 	return view;
+@@ -853,6 +856,7 @@
+ 		}
+ 
+ 		view->parent = parent_view;
++		weston_view_set_transform_parent(view->view, parent_view->view);
+ 		wl_list_insert(parent_view->children_list.prev,
+ 			       &view->children_link);
+ 		weston_desktop_view_propagate_layer(view);
+@@ -864,6 +868,7 @@
+ 		view = wl_container_of(link, view, link);
+ 		weston_desktop_view_destroy(view);
+ 	}
++	weston_desktop_surface_update_view_position(surface);
+ }
+ 
+ void
+--- a/libweston/desktop/xdg-shell.c
++++ b/libweston/desktop/xdg-shell.c
+@@ -23,6 +23,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Look up the parent of a popup at each use, and refuse a parent that is gone. Fit a menu to the output of the nearest view that has one. */
+ 
+ #include "config.h"
+ 
+@@ -129,7 +130,6 @@
+ 	struct weston_desktop_xdg_surface base;
+ 
+ 	struct wl_resource *resource;
+-	struct weston_desktop_xdg_surface *parent;
+ 	struct weston_desktop_seat *seat;
+ 	struct weston_geometry geometry;
+ 
+@@ -561,7 +561,15 @@
+ 
+ 	surface = weston_desktop_surface_get_surface(parent);
+ 	wl_list_for_each(parent_view, &surface->views, surface_link) {
+-		struct weston_output *output = parent_view->output;
++		struct weston_view *view = parent_view;
++		struct weston_output *output;
++
++		weston_view_update_transform(parent_view);
++		while (!view->output && view->geometry.parent)
++			view = view->geometry.parent;
++		output = view->output;
++		if (!output)
++			continue;
+ 
+ 		constrain_to_output(dsurface, parent_view,
+ 				    output, &geometry, positioner);
+@@ -1287,6 +1295,8 @@
+ 		weston_desktop_surface_get_implementation_data(dsurface);
+ 	struct weston_seat *wseat = wl_resource_get_user_data(seat_resource);
+ 	struct weston_desktop_seat *seat = weston_desktop_seat_from_seat(wseat);
++	struct weston_desktop_surface *parent =
++		weston_desktop_surface_get_parent(dsurface);
+ 	struct weston_desktop_surface *topmost;
+ 
+ 	/* Check that if we have a valid wseat we also got a valid desktop seat */
+@@ -1302,8 +1312,14 @@
+ 		return;
+ 	}
+ 
++	if (parent == NULL) {
++		if (!weston_desktop_surface_get_grab(dsurface))
++			weston_desktop_surface_popup_dismiss(dsurface);
++		return;
++	}
++
+ 	topmost = weston_desktop_seat_popup_grab_get_topmost_surface(seat);
+-	if (topmost != NULL && topmost != popup->parent->desktop_surface) {
++	if (topmost != NULL && topmost != parent) {
+ 		struct weston_desktop_client *client =
+ 			weston_desktop_surface_get_client(dsurface);
+ 		struct wl_resource *client_resource =
+@@ -1318,8 +1334,7 @@
+ 
+ 	popup->seat = seat;
+ 	weston_desktop_surface_popup_grab(popup->base.desktop_surface,
+-					  popup->parent->desktop_surface,
+-					  popup->seat, serial);
++					  parent, popup->seat, serial);
+ }
+ 
+ static bool
+@@ -1357,7 +1372,10 @@
+ 		return;
+ 	}
+ 
+-	parent_dsurface = popup->parent->desktop_surface;
++	parent_dsurface = weston_desktop_surface_get_parent(dsurface);
++	if (parent_dsurface == NULL)
++		return;
++
+ 	popup->geometry =
+ 		weston_desktop_xdg_positioner_get_geometry(positioner,
+ 							   dsurface,
+@@ -1417,10 +1435,13 @@
+ 	struct weston_desktop_surface *parent_dsurface;
+ 	struct weston_coord_surface offset;
+ 
+-	parent_dsurface = popup->parent->desktop_surface;
++	parent_dsurface = weston_desktop_surface_get_parent(dsurface);
++	if (parent_dsurface == NULL)
++		return;
++
+ 	offset = weston_coord_surface(popup->geometry.x,
+ 				      popup->geometry.y,
+-				      popup->parent->surface);
++				      weston_desktop_surface_get_surface(parent_dsurface));
+ 	weston_desktop_surface_set_relative_to(popup->base.desktop_surface,
+ 					       parent_dsurface,
+ 					       offset,
+@@ -1696,7 +1717,6 @@
+ 	struct weston_surface *wsurface = NULL;
+ 	struct weston_desktop_xdg_popup *popup = NULL;
+ 	struct weston_desktop_surface *parent_surface;
+-	struct weston_desktop_xdg_surface *parent;
+ 	struct weston_desktop_xdg_positioner *positioner =
+ 		wl_resource_get_user_data(positioner_resource);
+ 	struct weston_coord_surface offset;
+@@ -1724,7 +1744,15 @@
+ 	}
+ 
+ 	parent_surface = wl_resource_get_user_data(parent_resource);
+-	parent = weston_desktop_surface_get_implementation_data(parent_surface);
++	if (!parent_surface) {
++		struct weston_desktop_client *client =
++			weston_desktop_surface_get_client(dsurface);
++
++		wl_resource_post_error(weston_desktop_client_get_resource(client),
++				       XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
++				       "popup parent was destroyed");
++		return;
++	}
+ 
+ 	if (!is_positioner_valid(positioner)) {
+ 		wl_resource_post_error(resource,
+@@ -1746,7 +1774,6 @@
+ 		return;
+ 
+ 	popup->base.role = WESTON_DESKTOP_XDG_SURFACE_ROLE_POPUP;
+-	popup->parent = parent;
+ 
+ 	popup->geometry =
+ 		weston_desktop_xdg_positioner_get_geometry(positioner,
+@@ -1755,7 +1782,7 @@
+ 
+ 	offset = weston_coord_surface(popup->geometry.x,
+ 				      popup->geometry.y,
+-				      popup->parent->surface);
++				      weston_desktop_surface_get_surface(parent_surface));
+ 	weston_desktop_surface_set_relative_to(popup->base.desktop_surface,
+ 					       parent_surface,
+ 					       offset,
+--- a/desktop-shell/input-panel.c
++++ b/desktop-shell/input-panel.c
+@@ -22,6 +22,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Place the input panel for menus too, and skip a surface that has no output. */
+ 
+ #include "config.h"
+ 
+@@ -66,12 +67,16 @@
+ 
+ 	if (ip_surface->panel) {
+ 		struct weston_view *view = get_default_view(shell->text_input.surface);
++		struct weston_coord_surface cursor;
+ 		if (view == NULL)
+ 			return -1;
+-		pos = weston_view_get_pos_offset_global(view);
+-		pos.c.x += shell->text_input.cursor_rectangle.x2;
+-		pos.c.y += shell->text_input.cursor_rectangle.y2;
++		cursor = weston_coord_surface(shell->text_input.cursor_rectangle.x2,
++					      shell->text_input.cursor_rectangle.y2,
++					      view->surface);
++		pos = weston_coord_surface_to_global(view, cursor);
+ 	} else {
++		if (ip_surface->output == NULL)
++			return -1;
+ 		pos = ip_surface->output->pos;
+ 		pos.c.x += (ip_surface->output->width - ip_surface->surface->width) / 2;
+ 		pos.c.y += ip_surface->output->height - ip_surface->surface->height;
+--- a/kiosk-shell/kiosk-shell.c
++++ b/kiosk-shell/kiosk-shell.c
+@@ -22,6 +22,7 @@
+  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++/* Modified 2026-12-24: Leave menus at their place in the window when an output moves. */
+ 
+ #include "config.h"
+ 
+@@ -1377,7 +1378,7 @@
+ 			 layer_link.link) {
+ 		struct weston_coord_global pos;
+ 
+-		if (view->output != output)
++		if (view->output != output || view->geometry.parent)
+ 			continue;
+ 
+ 		pos = weston_coord_global_add(

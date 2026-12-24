@@ -1,3 +1,14 @@
+weston (16.0.1+ds2-6) blueberry-pie-os; urgency=medium
+
+  * Place a menu in its window as soon as the menu is created. Weston
+    crashed when the window was drawn before the menu, when a program
+    closed a window before its menu, when a menu opened from a menu that
+    was not shown yet, and when the input panel opened for a menu.
+  * Ignore clicks, touches and pens on the black curtain that covers the
+    screen while the desktop starts or fades. Weston crashed.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 24 Dec 2026 09:38:29 +0000
+
 weston (16.0.1+ds2-5) blueberry-pie-os; urgency=medium
 
   * With the Vulkan renderer on the Pi 4 and Pi 5, offer clients tiled

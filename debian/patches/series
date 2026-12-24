@@ -30,3 +30,5 @@
 0030-repaint-window.patch
 0031-missing-focus.patch
 0032-removed-device-grab.patch
+0033-fade-curtain.patch
+0034-popup-parent.patch
