@@ -125,7 +125,7 @@ pie_iosurface_bind(struct wl_display *display, struct wl_registry *registry,
 
 	wrapper = wl_proxy_create_wrapper(registry);
 	wl_proxy_set_queue((struct wl_proxy *) wrapper, wi->queue);
-	wi->version = version < 1 ? version : 1;
+	wi->version = version < 2 ? version : 2;
 	wi->manager = wl_registry_bind(wrapper, name,
 				       &pie_iosurface_manager_v1_interface,
 				       wi->version);
@@ -336,49 +336,81 @@ buffer_format(struct pie_iosurface *wi, IOSurfaceRef surface)
 	return __builtin_bswap32(pf);
 }
 
-struct wl_buffer *
-pie_iosurface_create_buffer(struct pie_iosurface *wi, IOSurfaceRef surface)
+static bool
+buffer_valid(struct pie_iosurface *wi, IOSurfaceRef surface, bool ycbcr)
 {
+	struct pie_iosurface_plane planes[kIOSurfacePIEMaxPlanes];
 	const IOSurfacePIEFormat *info;
 	uint64_t modifier = IOSurfacePIEGetDRMModifier(surface);
 	uint32_t format;
+	bool valid = false;
 
 	if (!pie_iosurface_ready(wi))
-		return NULL;
+		return false;
 	format = buffer_format(wi, surface);
 	info = IOSurfacePIEFormatForDRMFormat(format);
-	if (!format || !pie_iosurface_supports_modifier(wi, format, modifier) ||
-	    !info || !pie_iosurface_layout_valid(surface, info->planes[0].bytesPerElement)) {
+	if (format && info && pie_iosurface_supports_modifier(wi, format, modifier)) {
+		if (pie_iosurface_format_version(info) == 1)
+			valid = !ycbcr && pie_iosurface_layout_valid(surface, info->planes[0].bytesPerElement);
+		else if (wi->version >= 2 && IOSurfacePIEFormatForPixelFormat(IOSurfaceGetPixelFormat(surface)))
+			valid = pie_iosurface_ycbcr_layout(surface, info, planes) > 0;
+	}
+	if (!valid)
 		fprintf(stderr, "pie-iosurface: unsupported IOSurface %u format "
 			"0x%08x or layout 0x%016llx\n", IOSurfaceGetID(surface),
 			format, (unsigned long long) modifier);
-		return NULL;
-	}
-	return pie_iosurface_create_buffer_unchecked(wi, surface);
+	return valid;
+}
+
+static bool
+register_surface(struct pie_iosurface *wi, IOSurfaceRef surface, uint64_t *token)
+{
+	mach_port_t port = IOSurfaceCreateMachPort(surface);
+	int status;
+
+	if (port == MACH_PORT_NULL)
+		return false;
+	status = pie_iosurface_register_port(wi, PIE_IOSURFACE_KIND_SURFACE, port, token);
+	mach_port_deallocate(mach_task_self(), port);
+	if (status != 0)
+		fprintf(stderr, "pie-iosurface: IOSurface registration refused: %s\n",
+			strerror(status));
+	return status == 0;
+}
+
+struct wl_buffer *
+pie_iosurface_create_buffer(struct pie_iosurface *wi, IOSurfaceRef surface)
+{
+	return buffer_valid(wi, surface, false) ?
+	       pie_iosurface_create_buffer_unchecked(wi, surface) : NULL;
 }
 
 struct wl_buffer *
 pie_iosurface_create_buffer_unchecked(struct pie_iosurface *wi,
 					IOSurfaceRef surface)
 {
-	mach_port_t port = IOSurfaceCreateMachPort(surface);
 	uint64_t token;
-	int status;
 
-	if (port == MACH_PORT_NULL)
+	if (!register_surface(wi, surface, &token))
 		return NULL;
-	status = pie_iosurface_register_port(wi, PIE_IOSURFACE_KIND_SURFACE,
-					       port, &token);
-	mach_port_deallocate(mach_task_self(), port);
-	if (status != 0) {
-		fprintf(stderr, "pie-iosurface: IOSurface registration refused: %s\n",
-			strerror(status));
-		return NULL;
-	}
-
 	return pie_iosurface_manager_v1_create_buffer(wi->manager,
 							(uint32_t)(token >> 32),
 							(uint32_t) token);
+}
+
+struct wl_buffer *
+pie_iosurface_create_ycbcr_buffer(struct pie_iosurface *wi, IOSurfaceRef surface,
+				    uint32_t matrix, uint32_t range,
+				    uint32_t chroma_location)
+{
+	uint64_t token;
+
+	if (!buffer_valid(wi, surface, true) || !register_surface(wi, surface, &token))
+		return NULL;
+	return pie_iosurface_manager_v1_create_ycbcr_buffer(wi->manager,
+							      (uint32_t)(token >> 32),
+							      (uint32_t) token, matrix,
+							      range, chroma_location);
 }
 
 struct pie_iosurface_timeline_v1 *

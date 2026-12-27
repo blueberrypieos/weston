@@ -49,6 +49,7 @@
 #include <libweston/libweston.h>
 #include <libweston/backend-pie.h>
 #include <libweston/weston-log.h>
+#include "color-representation.h"
 #include "libweston-internal.h"
 #include "pixel-formats.h"
 #include "shared/helpers.h"
@@ -912,6 +913,14 @@ pair_supported(struct pie_iosurface *ios, uint32_t format, uint64_t modifier)
 	return false;
 }
 
+static uint32_t
+format_version(uint32_t format)
+{
+	const IOSurfacePIEFormat *entry = IOSurfacePIEFormatForDRMFormat(format);
+
+	return entry ? pie_iosurface_format_version(entry) : 1;
+}
+
 static const char *
 modifier_name(uint64_t modifier, char *buf, size_t size)
 {
@@ -941,32 +950,55 @@ tiled_layout_valid(struct pie_iosurface *ios, IOSurfaceRef surface,
 					 width, height, pitch));
 }
 
-static uint32_t
-drm_format_for_iosurface(struct pie_iosurface *ios, IOSurfaceRef surface,
-			 uint64_t modifier)
+static bool
+buffer_layout(struct pie_iosurface *ios, IOSurfaceRef surface, uint32_t version,
+	      struct pie_iosurface_buffer *buffer)
 {
+	struct pie_iosurface_plane planes[kIOSurfacePIEMaxPlanes];
 	const struct pixel_format_info *info;
+	const IOSurfacePIEFormat *entry;
 	OSType pf = IOSurfaceGetPixelFormat(surface);
-	uint32_t format;
+	uint64_t modifier = IOSurfacePIEGetDRMModifier(surface);
+	uint32_t format = IOSurfacePIEGetDRMFormat(surface);
 
-	format = IOSurfacePIEGetDRMFormat(surface);
-	if (format == 0 && !IOSurfacePIEFormatForPixelFormat(pf)) {
+	entry = IOSurfacePIEFormatForPixelFormat(pf);
+	if (format == 0 && !entry) {
 		if (format_supported(ios, pf))
 			format = pf;
 		else if (format_supported(ios, __builtin_bswap32(pf)))
 			format = __builtin_bswap32(pf);
 	}
 	if (format == 0 || !format_supported(ios, format))
-		return 0;
-
+		return false;
 	info = pixel_format_get_info(format);
-	if (!info || info->bpp % 8)
-		return 0;
+	if (!info)
+		return false;
+
+	buffer->format = format;
+	buffer->modifier = modifier;
+	buffer->ycbcr = info->color_model == COLOR_MODEL_YUV;
+	if (buffer->ycbcr || format_version(format) > 1) {
+		if (!entry || entry->drmFormat != format || version < 2 ||
+		    pie_iosurface_format_is_ycbcr(entry) != buffer->ycbcr ||
+		    modifier != DRM_FORMAT_MOD_LINEAR)
+			return false;
+		buffer->plane_count = pie_iosurface_ycbcr_layout(surface, entry, planes);
+		for (unsigned int i = 0; i < buffer->plane_count; i++) {
+			buffer->offsets[i] = planes[i].offset;
+			buffer->pitches[i] = planes[i].pitch;
+		}
+		buffer->stride = buffer->pitches[0];
+		return buffer->plane_count > 0;
+	}
+
+	if (!info->bpp || info->bpp % 8)
+		return false;
+	buffer->plane_count = 1;
+	buffer->stride = buffer->pitches[0] = (uint32_t) IOSurfaceGetBytesPerRow(surface);
 	if (modifier != DRM_FORMAT_MOD_LINEAR && pair_supported(ios, format, modifier))
 		return IOSurfacePIEGetDRMFormat(surface) == format &&
-		       tiled_layout_valid(ios, surface, format, modifier, info->bpp / 8) ?
-		       format : 0;
-	return pie_iosurface_layout_valid(surface, info->bpp / 8) ? format : 0;
+		       tiled_layout_valid(ios, surface, format, modifier, info->bpp / 8);
+	return pie_iosurface_layout_valid(surface, info->bpp / 8);
 }
 
 static bool
@@ -1033,6 +1065,25 @@ pie_iosurface_buffer_get(struct wl_resource *resource)
 				     &buffer_implementation))
 		return NULL;
 	return wl_resource_get_user_data(resource);
+}
+
+WL_EXPORT struct weston_color_representation
+pie_iosurface_color_representation(const struct weston_surface *surface,
+				   const struct weston_buffer *buffer)
+{
+	const struct pie_iosurface_buffer *own = buffer->iosurface;
+	struct weston_color_representation color = surface->color_representation;
+
+	if (own->ycbcr) {
+		if (color.matrix_coefficients == WESTON_COLOR_MATRIX_COEF_UNSET ||
+		    color.matrix_coefficients == WESTON_COLOR_MATRIX_COEF_IDENTITY)
+			color.matrix_coefficients = own->matrix;
+		if (color.quant_range == WESTON_COLOR_QUANT_RANGE_UNSET)
+			color.quant_range = own->range;
+		if (color.chroma_location == WESTON_YCBCR_CHROMA_LOCATION_UNSET)
+			color.chroma_location = own->chroma_location;
+	}
+	return weston_fill_color_representation(&color, buffer->pixel_format);
 }
 
 WL_EXPORT struct pie_timeline *
@@ -1663,7 +1714,11 @@ WL_EXPORT void
 pie_iosurface_surface_apply(struct weston_surface *surface,
 			      struct weston_surface_state *state)
 {
+	struct weston_buffer *buffer = state->buffer_ref.buffer;
+
 	surface->iosurface_commit_serial++;
+	if (buffer && buffer->type == WESTON_BUFFER_IOSURFACE)
+		buffer->iosurface->commits++;
 	unqueue_implicit(state);
 	point_release(&surface->release_timeline, &surface->release_point);
 	point_move(&surface->acquire_timeline, &surface->acquire_point,
@@ -1799,20 +1854,87 @@ manager_destroy(struct wl_client *client, struct wl_resource *resource)
 	wl_resource_destroy(resource);
 }
 
+static bool
+colour_description(uint32_t matrix, uint32_t range, uint32_t chroma_location,
+		   struct pie_iosurface_buffer *buffer)
+{
+	static const enum weston_ycbcr_chroma_location locations[] = {
+		[PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_0] = WESTON_YCBCR_CHROMA_LOCATION_TYPE_0,
+		[PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_1] = WESTON_YCBCR_CHROMA_LOCATION_TYPE_1,
+		[PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_2] = WESTON_YCBCR_CHROMA_LOCATION_TYPE_2,
+		[PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_3] = WESTON_YCBCR_CHROMA_LOCATION_TYPE_3,
+		[PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_4] = WESTON_YCBCR_CHROMA_LOCATION_TYPE_4,
+		[PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_5] = WESTON_YCBCR_CHROMA_LOCATION_TYPE_5,
+	};
+
+	switch (matrix) {
+	case PIE_IOSURFACE_MANAGER_V1_MATRIX_BT709:
+		buffer->matrix = WESTON_COLOR_MATRIX_COEF_BT709;
+		break;
+	case PIE_IOSURFACE_MANAGER_V1_MATRIX_BT601:
+		buffer->matrix = WESTON_COLOR_MATRIX_COEF_BT601;
+		break;
+	case PIE_IOSURFACE_MANAGER_V1_MATRIX_BT2020:
+		buffer->matrix = WESTON_COLOR_MATRIX_COEF_BT2020;
+		break;
+	default:
+		return false;
+	}
+	switch (range) {
+	case PIE_IOSURFACE_MANAGER_V1_RANGE_FULL:
+		buffer->range = WESTON_COLOR_QUANT_RANGE_FULL;
+		break;
+	case PIE_IOSURFACE_MANAGER_V1_RANGE_LIMITED:
+		buffer->range = WESTON_COLOR_QUANT_RANGE_LIMITED;
+		break;
+	default:
+		return false;
+	}
+	if (chroma_location < PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_0 ||
+	    chroma_location > PIE_IOSURFACE_MANAGER_V1_CHROMA_LOCATION_TYPE_5)
+		return false;
+	buffer->chroma_location = locations[chroma_location];
+	return true;
+}
+
 static void
-manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
-		      uint32_t new_id, uint32_t token_hi, uint32_t token_lo)
+colour_from_iosurface(IOSurfaceRef surface, struct pie_iosurface_buffer *buffer)
+{
+	switch (IOSurfacePIEGetYCbCrMatrix(surface)) {
+	case kIOSurfacePIEYCbCrMatrixBT601:
+		buffer->matrix = WESTON_COLOR_MATRIX_COEF_BT601;
+		break;
+	case kIOSurfacePIEYCbCrMatrixBT2020:
+		buffer->matrix = WESTON_COLOR_MATRIX_COEF_BT2020;
+		break;
+	default:
+		buffer->matrix = WESTON_COLOR_MATRIX_COEF_BT709;
+		break;
+	}
+	buffer->range =
+		IOSurfacePIEGetYCbCrRange(surface) == kIOSurfaceComponentRangeFullRange ?
+		WESTON_COLOR_QUANT_RANGE_FULL : WESTON_COLOR_QUANT_RANGE_LIMITED;
+	buffer->chroma_location = WESTON_YCBCR_CHROMA_LOCATION_TYPE_0;
+}
+
+struct colour_request {
+	uint32_t matrix, range, chroma_location;
+};
+
+static void
+create_buffer(struct wl_client *client, struct wl_resource *resource,
+	      uint32_t new_id, uint32_t token_hi, uint32_t token_lo,
+	      const struct colour_request *colour)
 {
 	struct pie_iosurface *ios = wl_resource_get_user_data(resource);
 	struct pie_iosurface_client *ic = client_get(client);
 	uint64_t token = ((uint64_t) token_hi << 32) | token_lo;
-	struct pie_iosurface_buffer *buffer;
+	struct pie_iosurface_buffer *buffer, new_buffer = { 0 };
 	struct wl_resource *buffer_resource;
 	IOSurfaceRef surface;
 	mach_port_t port;
-	uint32_t format;
-	uint64_t modifier;
 	kern_return_t kr;
+	bool valid;
 	char why[256], name[24];
 
 	port = claim(ios, ic, token, PIE_IOSURFACE_KIND_SURFACE);
@@ -1851,12 +1973,10 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 		return;
 	}
 
-	modifier = IOSurfacePIEGetDRMModifier(surface);
-	format = drm_format_for_iosurface(ios, surface, modifier);
-	if (format && !renderer_fits(ios, surface))
-		format = 0;
+	valid = buffer_layout(ios, surface, wl_resource_get_version(resource),
+			      &new_buffer) && renderer_fits(ios, surface);
 	why[0] = '\0';
-	if (!format) {
+	if (!valid) {
 		OSType pf = IOSurfaceGetPixelFormat(surface);
 
 		snprintf(why, sizeof why, "unsupported IOSurface pixel format "
@@ -1865,11 +1985,11 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 			 (pf >> 16) & 0xff, (pf >> 8) & 0xff, pf & 0xff,
 			 IOSurfaceGetBytesPerRow(surface),
 			 IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface));
-	} else if (!pair_supported(ios, format, modifier)) {
+	} else if (!pair_supported(ios, new_buffer.format, new_buffer.modifier)) {
 		snprintf(why, sizeof why, "IOSurface %u: %s in layout %s was "
 			 "not advertised", IOSurfaceGetID(surface),
-			 pixel_format_get_info(format)->drm_format_name,
-			 modifier_name(modifier, name, sizeof name));
+			 pixel_format_get_info(new_buffer.format)->drm_format_name,
+			 modifier_name(new_buffer.modifier, name, sizeof name));
 	}
 
 	if (why[0]) {
@@ -1882,6 +2002,28 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 		return;
 	}
 
+	if (colour) {
+		if (!new_buffer.ycbcr) {
+			CFRelease(surface);
+			wl_resource_post_error(resource,
+				PIE_IOSURFACE_MANAGER_V1_ERROR_INVALID_COLOUR,
+				"%s is not a YCbCr format",
+				pixel_format_get_info(new_buffer.format)->drm_format_name);
+			return;
+		}
+		if (!colour_description(colour->matrix, colour->range,
+					colour->chroma_location, &new_buffer)) {
+			CFRelease(surface);
+			wl_resource_post_error(resource,
+				PIE_IOSURFACE_MANAGER_V1_ERROR_INVALID_COLOUR,
+				"unknown matrix %u, range %u or chroma location %u",
+				colour->matrix, colour->range, colour->chroma_location);
+			return;
+		}
+	} else if (new_buffer.ycbcr) {
+		colour_from_iosurface(surface, &new_buffer);
+	}
+
 	buffer = calloc(1, sizeof *buffer);
 	buffer_resource = buffer ?
 		wl_resource_create(client, &wl_buffer_interface, 1, new_id) : NULL;
@@ -1892,12 +2034,10 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 		return;
 	}
 
+	*buffer = new_buffer;
 	buffer->iosurface = (void *) surface;
 	buffer->width = (int32_t) IOSurfaceGetWidth(surface);
 	buffer->height = (int32_t) IOSurfaceGetHeight(surface);
-	buffer->format = format;
-	buffer->stride = (uint32_t) IOSurfaceGetBytesPerRow(surface);
-	buffer->modifier = modifier;
 	buffer->scanout = IOSurfacePIEIsScanout(surface);
 	buffer->refs = 1;
 	buffer->resource = buffer_resource;
@@ -1910,9 +2050,26 @@ manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
 		"IOSurface %u, %dx%d %s, %s, %u bytes a row%s\n",
 		peer_pid(ic->peer), wl_resource_get_id(buffer_resource),
 		IOSurfaceGetID(surface), buffer->width, buffer->height,
-		pixel_format_get_info(format)->drm_format_name,
-		modifier_name(modifier, name, sizeof name), buffer->stride,
+		pixel_format_get_info(buffer->format)->drm_format_name,
+		modifier_name(buffer->modifier, name, sizeof name), buffer->stride,
 		buffer->scanout ? ", scan-out" : "");
+}
+
+static void
+manager_create_buffer(struct wl_client *client, struct wl_resource *resource,
+		      uint32_t new_id, uint32_t token_hi, uint32_t token_lo)
+{
+	create_buffer(client, resource, new_id, token_hi, token_lo, NULL);
+}
+
+static void
+manager_create_ycbcr_buffer(struct wl_client *client, struct wl_resource *resource,
+			    uint32_t new_id, uint32_t token_hi, uint32_t token_lo,
+			    uint32_t matrix, uint32_t range, uint32_t chroma_location)
+{
+	const struct colour_request colour = { matrix, range, chroma_location };
+
+	create_buffer(client, resource, new_id, token_hi, token_lo, &colour);
 }
 
 static void
@@ -1992,10 +2149,19 @@ feedback_send_tranche(struct wl_resource *resource,
 		      const struct pie_iosurface_format_modifier *pairs,
 		      unsigned int count, uint32_t flags)
 {
-	for (unsigned int i = 0; i < count; i++)
+	uint32_t version = wl_resource_get_version(resource);
+	unsigned int sent = 0;
+
+	for (unsigned int i = 0; i < count; i++) {
+		if (format_version(pairs[i].format) > version)
+			continue;
 		pie_iosurface_feedback_v1_send_tranche_modifier(resource,
 			pairs[i].format, (uint32_t) (pairs[i].modifier >> 32),
 			(uint32_t) pairs[i].modifier);
+		sent++;
+	}
+	if (count && !sent)
+		return;
 	pie_iosurface_feedback_v1_send_tranche_flags(resource, flags);
 	pie_iosurface_feedback_v1_send_tranche_done(resource);
 }
@@ -2187,6 +2353,7 @@ static const struct pie_iosurface_manager_v1_interface manager_implementation = 
 	.import_timeline = manager_import_timeline,
 	.get_surface = manager_get_surface,
 	.get_surface_feedback = manager_get_surface_feedback,
+	.create_ycbcr_buffer = manager_create_ycbcr_buffer,
 };
 
 static void
@@ -2310,6 +2477,8 @@ bind_manager(struct wl_client *client, void *data, uint32_t version,
 	for (unsigned int i = 0; i < ios->pair_count; i++) {
 		const struct pie_iosurface_format_modifier *p = &ios->pairs[i];
 
+		if (format_version(p->format) > version)
+			continue;
 		pie_iosurface_manager_v1_send_modifier(resource, p->format,
 			(uint32_t) (p->modifier >> 32), (uint32_t) p->modifier);
 	}
@@ -2567,7 +2736,7 @@ pie_iosurface_setup(struct weston_compositor *ec,
 		goto err;
 
 	ios->global = wl_global_create(ec->wl_display,
-				       &pie_iosurface_manager_v1_interface, 1,
+				       &pie_iosurface_manager_v1_interface, 2,
 				       ios, bind_manager);
 	if (!ios->global)
 		goto err;

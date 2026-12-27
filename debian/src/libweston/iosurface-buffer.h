@@ -31,12 +31,15 @@
 #include <stdint.h>
 #include <wayland-util.h>
 
+struct weston_color_representation;
 struct weston_compositor;
 struct weston_surface;
 struct weston_surface_state;
 struct weston_subsurface;
 struct wl_resource;
 struct pie_iosurface_client;
+
+#define PIE_IOSURFACE_BUFFER_PLANES 3
 
 struct pie_iosurface_buffer {
 	unsigned int refs;
@@ -46,6 +49,13 @@ struct pie_iosurface_buffer {
 	uint32_t format;
 	uint32_t stride;
 	uint64_t modifier;
+
+	unsigned int plane_count;
+	uint32_t offsets[PIE_IOSURFACE_BUFFER_PLANES];
+	uint32_t pitches[PIE_IOSURFACE_BUFFER_PLANES];
+	bool ycbcr;
+	int matrix, range, chroma_location;
+	uint64_t commits;
 
 	bool scanout;
 	struct pie_iosurface_client *owner;
@@ -153,6 +163,10 @@ pie_iosurface_buffer_unref(struct pie_iosurface_buffer *buffer);
 
 struct pie_iosurface_buffer *
 pie_iosurface_buffer_get(struct wl_resource *resource);
+
+struct weston_color_representation
+pie_iosurface_color_representation(const struct weston_surface *surface,
+				   const struct weston_buffer *buffer);
 
 struct pie_timeline *
 pie_timeline_ref(struct pie_timeline *timeline);

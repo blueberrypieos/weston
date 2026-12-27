@@ -48,6 +48,7 @@
 #include "buffer-use.h"
 #include <pie/gpud_client_death.h>
 #include "atomic-test.h"
+#include "buffer-layout.h"
 #include "service-wait.h"
 #include "enable-retry.h"
 #include "busy-wait.h"
@@ -403,6 +404,8 @@ pie_import_create(struct pie_backend *b, IOSurfaceRef surface, uint32_t fourcc, 
 		.fourcc = fourcc, .plane_count = 1, .modifier = GPUD_DISPLAY_MOD_LINEAR,
 		.pitches = { IOSurfaceGetBytesPerRow(surface) },
 	};
+	if (buffer && buffer->type == WESTON_BUFFER_IOSURFACE)
+		pie_layout_fill(&import->layout, buffer->iosurface);
 	import->buffer = buffer;
 	import->use.idle = true;
 	if (buffer) {
@@ -1053,7 +1056,8 @@ pie_node_state(struct pie_output *o, struct weston_paint_node *node,
 	    !node->surf_xform_valid || !node->surf_xform.identity_pipeline ||
 	    node->buffer_source_x != 0 || node->buffer_source_y != 0 ||
 	    node->buffer_source_width != ib->width || node->buffer_source_height != ib->height ||
-	    ib->width <= 0 || ib->height <= 0 || node->output_dest.width <= 0 || node->output_dest.height <= 0)
+	    ib->width <= 0 || ib->height <= 0 || node->output_dest.width <= 0 || node->output_dest.height <= 0 ||
+	    (pie_layout_extended(ib, require_scanout) && !(o->backend->capabilities & GPUD_DISPLAY_CAP_LAYOUTS)))
 		return false;
 	*state = (struct gpud_display_atomic_plane){
 		.plane_id = plane->id, .flags = GPUD_DISPLAY_STATE_DIRECT,
@@ -1061,6 +1065,10 @@ pie_node_state(struct pie_output *o, struct weston_paint_node *node,
 		.dst_x = node->output_dest.x, .dst_y = node->output_dest.y,
 		.dst_w = node->output_dest.width, .dst_h = node->output_dest.height,
 	};
+	if (ib->ycbcr) {
+		struct weston_color_representation color = pie_iosurface_color_representation(node->surface, buffer);
+		state->flags |= pie_colour_flags(color.matrix_coefficients, color.quant_range);
+	}
 	if (state->dst_x < 0 || state->dst_y < 0 ||
 	    (uint64_t)state->dst_x + state->dst_w > (unsigned)o->mode->base.width ||
 	    (uint64_t)state->dst_y + state->dst_h > (unsigned)o->mode->base.height) return false;
@@ -1130,18 +1138,31 @@ pie_feedback_plane(struct pie_output *o, struct weston_paint_node *node, struct 
 	return NULL;
 }
 
+static unsigned
+pie_offer_pairs(struct pie_backend *b, const struct gpud_display_plane *plane,
+	struct pie_iosurface_format_modifier *pairs)
+{
+	const struct pie_iosurface_format_modifier *advertised;
+	unsigned count, n, plain = 0;
+	advertised = pie_iosurface_advertised_pairs(&count);
+	n = pie_scanout_pairs(plane, advertised, count, pairs);
+	if (b->capabilities & GPUD_DISPLAY_CAP_LAYOUTS) return n;
+	for (unsigned i = 0; i < n; i++)
+		if (pairs[i].modifier == GPUD_DISPLAY_MOD_LINEAR &&
+		    pixel_format_get_info(pairs[i].format)->color_model != COLOR_MODEL_YUV)
+			pairs[plain++] = pairs[i];
+	return plain;
+}
+
 static void
 pie_feedback(struct pie_output *output, struct weston_paint_node *candidate)
 {
 	struct weston_paint_node *pnode;
 	struct pie_iosurface_feedback *fb;
 	struct pie_iosurface_format_modifier pairs[GPUD_DISPLAY_MAX_FORMATS];
-	const struct pie_iosurface_format_modifier *advertised;
 	uint64_t now = pie_now(), free_bytes, largest, bytes;
 	bool good, pool;
-	unsigned int n, count;
-
-	advertised = pie_iosurface_advertised_pairs(&count);
+	unsigned int n;
 
 	wl_list_for_each(pnode, &output->base.paint_node_z_order_list, z_order_link) {
 		struct weston_surface *surface = pnode->surface;
@@ -1159,7 +1180,8 @@ pie_feedback(struct pie_output *output, struct weston_paint_node *candidate)
 			    (bytes > largest || bytes > free_bytes / 3))
 				good = false;
 		}
-		n = good ? pie_scanout_pairs(plane, advertised, count, pairs) : 0;
+		n = good ? pie_offer_pairs(output->backend, plane, pairs) : 0;
+		good = n > 0;
 		if (!pie_offer_due(&fb->pending, &fb->pending_since, good,
 				   pie_iosurface_feedback_offered(fb) &&
 				   (!good || pie_pairs_equal(pairs, n, fb->scanout_pairs, fb->scanout_count)),

@@ -1,3 +1,24 @@
+weston (16.0.1+ds2-8) blueberry-pie-os; urgency=medium
+
+  * Offer version 2 of pie_iosurface_v1. Clients can show windows with
+    NV12, NV15, NV16, NV20, P010, P030, YUV420, YUYV and UYVY buffers.
+    The matrix and the range come from the buffer, the IOSurface or
+    wp_color_representation_surface_v1.
+  * With the pixman renderer, convert these formats and the 16-bit
+    floating-point formats on the CPU. Convert the damaged part of each
+    commit.
+  * With the Vulkan renderer, sample the planes of these formats and convert
+    them in the shader. Convert NV15, NV20 and P030 on the CPU. Offer RGB565,
+    the 2101010 formats and the 16-bit floating-point formats.
+  * Pass video buffers with their matrix and range to display planes when
+    the display service reports surface layouts.
+  * Redraw a surface when its colour representation changes.
+  * weston-simple-iosurface shows colour bars in each format, in a window
+    or fullscreen.
+  * Draw a whole window again after one of its frames was dropped.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 25 Dec 2026 06:56:16 +0000
+
 weston (16.0.1+ds2-7) blueberry-pie-os; urgency=medium
 
   * Let a program hide its window, draw on and show the window again. Weston

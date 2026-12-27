@@ -1,0 +1,839 @@
+Description: Show windows with video formats
+ Convert YCbCr and floating-point IOSurfaces to an RGB image when the pixman
+ renderer first draws a commit. Convert the damaged part while the size, the
+ format, the viewport and the colours stay the same. Offer the formats to
+ clients. Limit the images of all clients to 256 MB and those of one client
+ to half of it. The opaque part of a surface over the limit is black. The
+ surface is tried again every second and when an image is freed. Drop the
+ buffer and the image of a surface that detaches its buffer.
+ Redraw a surface when its colour representation changes and when it gets
+ a buffer after a dropped commit. Keep the colour representation of a
+ dropped commit back until the next buffer, and check a commit without a
+ buffer against the format of the last committed one. Build the conversion
+ and the client that shows the formats.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+---
+--- a/clients/meson.build
++++ b/clients/meson.build
+@@ -1,3 +1,4 @@
++# Modified 2026-12-24: Build the IOSurface client with the colour representation protocol.
+ if get_option('resize-pool')
+ 	config_h.set('USE_RESIZE_POOL', '1')
+ endif
+@@ -552,9 +553,10 @@
+ 		  pie_iosurface_v1_client_protocol_h, pie_iosurface_v1_protocol_c,
+ 		  xdg_shell_client_protocol_h, xdg_shell_protocol_c,
+ 		  viewporter_client_protocol_h, viewporter_protocol_c,
++		  color_representation_v1_client_protocol_h, color_representation_v1_protocol_c,
+ 		  presentation_time_client_protocol_h, presentation_time_protocol_c ],
+ 		include_directories: common_inc,
+-		dependencies: [ dep_wayland_client, dependency('IOSurface'),
++		dependencies: [ dep_wayland_client, dep_libm, dependency('IOSurface'),
+ 			declare_dependency(link_args: [ '-framework', 'CoreFoundation' ]) ],
+ 		install: true)
+ endif
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -1,5 +1,6 @@
+ # Modified 2026-12-15: Build the gamepad server bindings.
+ # Modified 2026-12-18: Use the Vulkan headers only for libweston on PIE.
++# Modified 2026-12-24: Build the pixel conversion.
+ deps_libweston = [
+ 	dep_wayland_server,
+ 	dep_pixman,
+@@ -147,6 +148,7 @@
+ 	config_h.set('HAVE_PIE_IOSURFACE', '1')
+ 	srcs_libweston += [
+ 		'../debian/src/libweston/iosurface-buffer.c',
++		'../debian/src/libweston/pie-convert.c',
+ 		pie_iosurface_v1_protocol_c,
+ 		pie_iosurface_v1_server_protocol_h,
+ 	]
+--- a/libweston/pixman-renderer.c
++++ b/libweston/pixman-renderer.c
+@@ -27,6 +27,9 @@
+ /* Modified 2026-12-14: Handle IOSurface attachment and pixman output allocation failures. */
+ /* Modified 2026-12-17: Lock IOSurfaces per repaint. Report failed reads and allocations.
+  * Drop images after repeated read failures. */
++/* Modified 2026-12-24: Convert YCbCr and floating-point IOSurfaces to an RGB image. Leave out a
++ * surface that has no memory for its image and try it again later. Drop the buffer of a surface
++ * that detaches it. */
+ 
+ #include "config.h"
+ 
+@@ -45,6 +48,7 @@
+ #include <IOSurface/IOSurfaceRef.h>
+ #include <IOSurface/IOSurfacePIE.h>
+ #include "iosurface-buffer.h"
++#include "pie-convert.h"
+ #endif
+ #include "shared/xalloc.h"
+ 
+@@ -59,6 +63,21 @@
+ 	struct wl_list renderbuffer_list;
+ };
+ 
++#ifdef HAVE_PIE_IOSURFACE
++struct pixman_shadow {
++	pixman_image_t *image;
++	size_t bytes;
++	uint32_t format;
++	int32_t width, height;
++	enum pie_convert_matrix matrix;
++	enum pie_convert_range range;
++	uint64_t serial, geometry;
++	pixman_region32_t stale;
++	struct wl_list link;
++	struct wl_client *client;
++};
++#endif
++
+ struct pixman_surface_state {
+ 	struct weston_surface *surface;
+ 
+@@ -70,6 +89,9 @@
+ 	struct wl_list access_link;
+ 	struct weston_log_pacer read_pacer;
+ 	unsigned int read_failures;
++	bool converted;
++	struct pixman_shadow shadow;
++	struct wl_list waiting_link;
+ #endif
+ 
+ 	struct wl_listener buffer_destroy_listener;
+@@ -96,6 +118,15 @@
+ 	pixman_image_t *debug_color;
+ 	struct weston_binding *debug_binding;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	size_t shadow_bytes;
++	struct wl_list shadows;
++	struct wl_list waiting_surfaces;
++	struct wl_event_source *retry_timer;
++	int retry_ms;
++	struct weston_log_pacer memory_pacer;
++#endif
++
+ 	struct wl_signal destroy_signal;
+ };
+ 
+@@ -293,12 +324,17 @@
+ 		CFRelease(ps->iosurface);
+ 		ps->iosurface = NULL;
+ 	}
++	ps->converted = false;
+ #endif
+ }
+ 
+ #ifdef HAVE_PIE_IOSURFACE
+ 
+ #define IOSURFACE_READ_FAILURE_LIMIT 5
++#define SHADOW_BYTES_LIMIT ((size_t)256 * 1024 * 1024)
++#define SHADOW_CLIENT_LIMIT (SHADOW_BYTES_LIMIT / 2)
++#define SHADOW_RETRY_MS 1000
++#define SHADOW_LOG_MS 10000
+ 
+ static bool
+ pixman_lock_iosurface(struct pixman_surface_state *ps)
+@@ -315,6 +351,271 @@
+ }
+ 
+ static void
++pixman_schedule_retry(struct pixman_renderer *pr, int ms)
++{
++	if (!pr->retry_timer || (pr->retry_ms && pr->retry_ms <= ms))
++		return;
++	pr->retry_ms = ms;
++	wl_event_source_timer_update(pr->retry_timer, ms);
++}
++
++static int
++pixman_retry_surfaces(void *data)
++{
++	struct pixman_renderer *pr = data;
++	struct pixman_surface_state *ps, *next;
++	struct weston_view *view;
++
++	pr->retry_ms = 0;
++	wl_list_for_each_safe(ps, next, &pr->waiting_surfaces, waiting_link) {
++		wl_list_remove(&ps->waiting_link);
++		wl_list_init(&ps->waiting_link);
++		pixman_region32_union_rect(&ps->surface->damage, &ps->surface->damage,
++					   0, 0, ps->surface->width, ps->surface->height);
++		wl_list_for_each(view, &ps->surface->views, surface_link)
++			weston_view_schedule_repaint(view);
++	}
++	return 0;
++}
++
++static void
++pixman_stop_waiting(struct pixman_renderer *pr, struct pixman_surface_state *ps)
++{
++	wl_list_remove(&ps->waiting_link);
++	wl_list_init(&ps->waiting_link);
++	if (!pr->retry_ms || !wl_list_empty(&pr->waiting_surfaces))
++		return;
++	pr->retry_ms = 0;
++	wl_event_source_timer_update(pr->retry_timer, 0);
++}
++
++static void
++pixman_release_shadow(struct pixman_surface_state *ps)
++{
++	struct pixman_renderer *pr = get_renderer(ps->surface->compositor);
++	struct pixman_shadow *shadow = &ps->shadow;
++
++	pixman_stop_waiting(pr, ps);
++	if (!shadow->image)
++		return;
++	pixman_image_unref(shadow->image);
++	shadow->image = NULL;
++	wl_list_remove(&shadow->link);
++	pr->shadow_bytes -= shadow->bytes;
++	shadow->bytes = 0;
++	if (!wl_list_empty(&pr->waiting_surfaces))
++		pixman_schedule_retry(pr, 1);
++}
++
++static size_t
++pixman_client_bytes(struct pixman_renderer *pr, const struct wl_client *client)
++{
++	const struct pixman_shadow *shadow;
++	size_t bytes = 0;
++
++	wl_list_for_each(shadow, &pr->shadows, link)
++		if (shadow->client == client)
++			bytes += shadow->bytes;
++	return bytes;
++}
++
++static bool
++pixman_allocate_shadow(struct pixman_surface_state *ps)
++{
++	struct pixman_renderer *pr = get_renderer(ps->surface->compositor);
++	struct pixman_shadow *shadow = &ps->shadow;
++	const struct pixel_format_info *info =
++		pixel_format_get_info(pie_convert_target_format(shadow->format));
++	struct wl_client *client = ps->surface->resource ?
++		wl_resource_get_client(ps->surface->resource) : NULL;
++	size_t bytes = (size_t)shadow->width * shadow->height * 4;
++	size_t client_bytes = pixman_client_bytes(pr, client);
++
++	if (bytes <= SHADOW_BYTES_LIMIT - pr->shadow_bytes &&
++	    client_bytes + bytes <= SHADOW_CLIENT_LIMIT)
++		shadow->image = pixman_image_create_bits_no_clear(info->pixman_format,
++								  shadow->width, shadow->height,
++								  NULL, 0);
++	if (!shadow->image) {
++		weston_log_paced(&pr->memory_pacer, 1, SHADOW_LOG_MS,
++				 "pixman: warning: no memory to convert IOSurface %u (%dx%d, "
++				 "%zu MB in use, %zu MB by its client)\n",
++				 IOSurfaceGetID(ps->iosurface), shadow->width, shadow->height,
++				 pr->shadow_bytes >> 20, client_bytes >> 20);
++		return false;
++	}
++	shadow->bytes = bytes;
++	shadow->client = client;
++	wl_list_insert(&pr->shadows, &shadow->link);
++	pr->shadow_bytes += bytes;
++	if (!wl_list_empty(&ps->waiting_link))
++		pixman_schedule_retry(pr, 1);
++	pixman_region32_fini(&shadow->stale);
++	pixman_region32_init_rect(&shadow->stale, 0, 0, shadow->width, shadow->height);
++	ps->image = pixman_image_ref(shadow->image);
++	return true;
++}
++
++static void
++pixman_shown_region(struct weston_surface *surface, pixman_region32_t *shown)
++{
++	pixman_region32_t area;
++
++	pixman_region32_init_rect(&area, 0, 0, surface->width, surface->height);
++	weston_surface_to_buffer_region(surface, &area, shown);
++	pixman_region32_fini(&area);
++}
++
++static void
++pixman_attach_shadow(struct pixman_surface_state *ps, struct weston_buffer *buffer)
++{
++	struct pixman_shadow *shadow = &ps->shadow;
++	struct weston_surface *surface = ps->surface;
++	pixman_region32_t changed;
++
++	if (shadow->format != buffer->pixel_format->format ||
++	    shadow->width != buffer->width || shadow->height != buffer->height)
++		pixman_release_shadow(ps);
++	shadow->format = buffer->pixel_format->format;
++	shadow->width = buffer->width;
++	shadow->height = buffer->height;
++	ps->converted = true;
++
++	if (shadow->image) {
++		ps->image = pixman_image_ref(shadow->image);
++		pixman_region32_init(&changed);
++		weston_surface_to_buffer_region(surface, &surface->damage, &changed);
++		if (shadow->geometry != surface->iosurface_geometry_serial)
++			pixman_region32_union_rect(&changed, &changed, 0, 0,
++						   shadow->width, shadow->height);
++		pixman_region32_union(&shadow->stale, &shadow->stale, &changed);
++		if (shadow->serial != surface->iosurface_commit_serial) {
++			pixman_region32_t hidden;
++
++			pixman_shown_region(surface, &changed);
++			pixman_region32_init_rect(&hidden, 0, 0, shadow->width, shadow->height);
++			pixman_region32_subtract(&hidden, &hidden, &changed);
++			pixman_region32_union(&shadow->stale, &shadow->stale, &hidden);
++			pixman_region32_fini(&hidden);
++		}
++		pixman_region32_intersect_rect(&shadow->stale, &shadow->stale,
++					       0, 0, shadow->width, shadow->height);
++		pixman_region32_fini(&changed);
++	}
++	shadow->serial = surface->iosurface_commit_serial;
++	shadow->geometry = surface->iosurface_geometry_serial;
++}
++
++static enum pie_convert_matrix
++pixman_convert_matrix(enum weston_color_matrix_coef coefficients)
++{
++	switch (coefficients) {
++	case WESTON_COLOR_MATRIX_COEF_BT601:
++		return PIE_CONVERT_BT601;
++	case WESTON_COLOR_MATRIX_COEF_BT2020:
++		return PIE_CONVERT_BT2020;
++	default:
++		return PIE_CONVERT_BT709;
++	}
++}
++
++static bool
++pixman_update_shadow(struct pixman_surface_state *ps, bool whole)
++{
++	const struct weston_buffer *buffer = ps->buffer_ref.buffer;
++	const struct pie_iosurface_buffer *iosurface = buffer->iosurface;
++	struct weston_color_representation color =
++		pie_iosurface_color_representation(ps->surface, buffer);
++	struct pixman_shadow *shadow = &ps->shadow;
++	struct pie_convert_source source = {
++		.data = IOSurfaceGetBaseAddress(ps->iosurface),
++		.size = IOSurfaceGetAllocSize(ps->iosurface),
++		.format = shadow->format,
++		.width = shadow->width,
++		.height = shadow->height,
++		.matrix = pixman_convert_matrix(color.matrix_coefficients),
++		.range = color.quant_range == WESTON_COLOR_QUANT_RANGE_FULL ?
++			 PIE_CONVERT_FULL : PIE_CONVERT_LIMITED,
++	};
++	struct pie_convert_target target;
++	pixman_region32_t region;
++	pixman_box32_t *boxes;
++	bool success = true;
++	int count;
++
++	if (!shadow->image && !pixman_allocate_shadow(ps))
++		return false;
++	for (unsigned int i = 0; i < iosurface->plane_count; i++) {
++		source.offsets[i] = iosurface->offsets[i];
++		source.strides[i] = iosurface->pitches[i];
++	}
++	target.data = pixman_image_get_data(shadow->image);
++	target.stride = pixman_image_get_stride(shadow->image);
++	target.size = (size_t)target.stride * shadow->height;
++
++	if (shadow->matrix != source.matrix || shadow->range != source.range) {
++		pixman_region32_fini(&shadow->stale);
++		pixman_region32_init_rect(&shadow->stale, 0, 0, shadow->width, shadow->height);
++		shadow->matrix = source.matrix;
++		shadow->range = source.range;
++	}
++
++	pixman_region32_init(&region);
++	if (whole) {
++		pixman_region32_copy(&region, &shadow->stale);
++	} else {
++		pixman_box32_t *shown;
++
++		pixman_shown_region(ps->surface, &region);
++		shown = pixman_region32_extents(&region);
++		pixman_region32_intersect_rect(&region, &shadow->stale,
++					       shown->x1 - 1, shown->y1 - 1,
++					       shown->x2 - shown->x1 + 2,
++					       shown->y2 - shown->y1 + 2);
++	}
++	boxes = pixman_region32_rectangles(&region, &count);
++	for (int i = 0; i < count && success; i++)
++		success = pie_convert(&source, &target, boxes[i].x1, boxes[i].y1,
++				      boxes[i].x2 - boxes[i].x1, boxes[i].y2 - boxes[i].y1);
++	if (success)
++		pixman_region32_subtract(&shadow->stale, &shadow->stale, &region);
++	pixman_region32_fini(&region);
++	return success;
++}
++
++static void
++pixman_wait_for_memory(struct weston_paint_node *pnode, pixman_region32_t *repaint)
++{
++	static const pixman_color_t black = { 0, 0, 0, 0xffff };
++	struct weston_output *output = pnode->output;
++	struct pixman_renderer *pr = get_renderer(output->compositor);
++	struct pixman_output_state *po = get_output_state(output);
++	struct pixman_surface_state *ps = get_surface_state(pnode->surface);
++	pixman_region32_t pixels;
++	pixman_box32_t *boxes;
++	int count;
++
++	if (wl_list_empty(&ps->waiting_link))
++		wl_list_insert(&pr->waiting_surfaces, &ps->waiting_link);
++	pixman_schedule_retry(pr, SHADOW_RETRY_MS);
++	if (!pnode->is_fully_opaque && pnode->alpha != 1.0f)
++		return;
++
++	pixman_region32_init(&pixels);
++	if (pnode->is_fully_opaque)
++		pixman_region32_copy(&pixels, repaint);
++	else
++		pixman_region32_intersect(&pixels, repaint, &pnode->view->transform.opaque);
++	weston_region_global_to_output(&pixels, output, &pixels);
++	pixman_region32_intersect_rect(&pixels, &pixels, 0, 0,
++				       po->fb_size.width, po->fb_size.height);
++	boxes = pixman_region32_rectangles(&pixels, &count);
++	pixman_image_fill_boxes(PIXMAN_OP_SRC, po->shadow_image ? po->shadow_image : po->hw_buffer,
++				&black, count, boxes);
++	pixman_region32_fini(&pixels);
++}
++
++static void
+ pixman_drop_iosurface(struct pixman_surface_state *ps)
+ {
+ 	if (ps->buffer_destroy_listener.notify) {
+@@ -322,6 +623,7 @@
+ 		ps->buffer_destroy_listener.notify = NULL;
+ 	}
+ 	surface_state_drop_image(ps);
++	pixman_release_shadow(ps);
+ 	weston_buffer_reference(&ps->buffer_ref, NULL, BUFFER_WILL_NOT_BE_ACCESSED);
+ 	weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
+ 	ps->read_failures = 0;
+@@ -511,7 +813,11 @@
+ 	assert(pnode->surf_xform.transform == NULL);
+ 
+ 	/* No buffer attached */
++#ifdef HAVE_PIE_IOSURFACE
++	if (!ps->image && !ps->converted)
++#else
+ 	if (!ps->image)
++#endif
+ 		return true;
+ 
+ 	if (ps->buffer_ref.buffer && ps->buffer_ref.buffer->type == WESTON_BUFFER_SHM &&
+@@ -529,7 +835,14 @@
+ 
+ #ifdef HAVE_PIE_IOSURFACE
+ 	if (ps->iosurface && wl_list_empty(&ps->access_link)) {
+-		if (!pixman_lock_iosurface(ps)) {
++		bool readable = pixman_lock_iosurface(ps);
++
++		if (readable && ps->converted && !pixman_update_shadow(ps, false)) {
++			IOSurfaceUnlock(ps->iosurface, kIOSurfaceLockReadOnly, NULL);
++			pixman_wait_for_memory(pnode, &repaint);
++			goto out;
++		}
++		if (!readable) {
+ 			if (++ps->read_failures >= IOSURFACE_READ_FAILURE_LIMIT) {
+ 				pixman_drop_iosurface(ps);
+ 				goto out;
+@@ -799,7 +1112,11 @@
+ 		ps->image = pixman_image_create_bits(pixel_info->pixman_format,
+ 						     buffer->width, buffer->height,
+ 						     base, buffer->stride);
+-	if (!ps->image) {
++	else if (base && pie_convert_target_format(pixel_info->format))
++		pixman_attach_shadow(ps, buffer);
++	if (!ps->converted)
++		pixman_release_shadow(ps);
++	if (!ps->image && !ps->converted) {
+ 		weston_log("pixman: cannot read IOSurface %u\n",
+ 			   IOSurfaceGetID(surface));
+ 		if (buffer->resource)
+@@ -840,8 +1157,10 @@
+ 
+ 	surface_state_drop_image(ps);
+ #ifdef HAVE_PIE_IOSURFACE
+-	if (!buffer || buffer->type != WESTON_BUFFER_IOSURFACE)
++	if (!buffer || buffer->type != WESTON_BUFFER_IOSURFACE) {
+ 		ps->read_failures = 0;
++		pixman_release_shadow(ps);
++	}
+ #endif
+ 
+ 	if (!buffer)
+@@ -905,6 +1224,27 @@
+ }
+ 
+ static void
++pixman_renderer_detach(struct weston_surface *surface)
++{
++	struct pixman_surface_state *ps = surface->renderer_state;
++
++	if (!ps)
++		return;
++	if (ps->buffer_destroy_listener.notify) {
++		wl_list_remove(&ps->buffer_destroy_listener.link);
++		ps->buffer_destroy_listener.notify = NULL;
++	}
++	surface_state_drop_image(ps);
++#ifdef HAVE_PIE_IOSURFACE
++	pixman_release_shadow(ps);
++	ps->read_failures = 0;
++#endif
++	weston_buffer_reference(&ps->buffer_ref, NULL,
++				BUFFER_WILL_NOT_BE_ACCESSED);
++	weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
++}
++
++static void
+ pixman_renderer_surface_state_destroy(struct pixman_surface_state *ps)
+ {
+ 	wl_list_remove(&ps->surface_destroy_listener.link);
+@@ -917,6 +1257,10 @@
+ 	ps->surface->renderer_state = NULL;
+ 
+ 	surface_state_drop_image(ps);
++#ifdef HAVE_PIE_IOSURFACE
++	pixman_release_shadow(ps);
++	pixman_region32_fini(&ps->shadow.stale);
++#endif
+ 	weston_buffer_reference(&ps->buffer_ref, NULL,
+ 				BUFFER_WILL_NOT_BE_ACCESSED);
+ 	weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
+@@ -958,6 +1302,10 @@
+ 	surface->renderer_state = ps;
+ 
+ 	ps->surface = surface;
++#ifdef HAVE_PIE_IOSURFACE
++	pixman_region32_init(&ps->shadow.stale);
++	wl_list_init(&ps->waiting_link);
++#endif
+ 
+ 	ps->surface_destroy_listener.notify =
+ 		surface_state_handle_surface_destroy;
+@@ -978,6 +1326,10 @@
+ 	struct pixman_renderer *pr = get_renderer(ec);
+ 
+ 	wl_signal_emit(&pr->destroy_signal, pr);
++#ifdef HAVE_PIE_IOSURFACE
++	if (pr->retry_timer)
++		wl_event_source_remove(pr->retry_timer);
++#endif
+ 	weston_binding_destroy(pr->debug_binding);
+ 	free(pr);
+ 
+@@ -995,7 +1347,11 @@
+ 	struct pixman_surface_state *ps = get_surface_state(surface);
+ 	pixman_image_t *out_buf;
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (!ps->image && !ps->converted)
++#else
+ 	if (!ps->image)
++#endif
+ 		return -1;
+ 
+ 	out_buf = pixman_image_create_bits(format, width, height,
+@@ -1003,13 +1359,18 @@
+ 	if (!out_buf)
+ 		return -1;
+ 
+-	pixman_image_set_transform(ps->image, NULL);
+ #ifdef HAVE_PIE_IOSURFACE
+ 	if (ps->iosurface && !pixman_lock_iosurface(ps)) {
+ 		pixman_image_unref(out_buf);
+ 		return -1;
+ 	}
++	if (ps->converted && !pixman_update_shadow(ps, true)) {
++		IOSurfaceUnlock(ps->iosurface, kIOSurfaceLockReadOnly, NULL);
++		pixman_image_unref(out_buf);
++		return -1;
++	}
+ #endif
++	pixman_image_set_transform(ps->image, NULL);
+ 	pixman_image_composite32(PIXMAN_OP_SRC,
+ 				 ps->image,    /* src */
+ 				 NULL,         /* mask */
+@@ -1223,11 +1584,11 @@
+ 	size_t k;
+ 
+ 	for (k = 0; (f = IOSurfacePIEFormatAtIndex(k)) != NULL; k++) {
+-		if (f->planeCount != 0)
+-			continue;
+ 		info = pixel_format_get_info(f->drmFormat);
+-		if (!info || !info->pixman_format ||
+-		    !pixman_format_supported_source(info->pixman_format))
++		if (!info || (info->pixman_format ?
++			      f->planeCount != 0 ||
++			      !pixman_format_supported_source(info->pixman_format) :
++			      !pie_convert_target_format(f->drmFormat)))
+ 			continue;
+ 		for (i = 0; i < n && pairs[i].format != f->drmFormat; i++)
+ 			;
+@@ -1257,6 +1618,7 @@
+ 	renderer->base.resize_output = pixman_renderer_resize_output;
+ 	renderer->base.flush_damage = pixman_renderer_flush_damage;
+ 	renderer->base.attach = pixman_renderer_attach;
++	renderer->base.detach = pixman_renderer_detach;
+ 	renderer->base.destroy = pixman_renderer_destroy;
+ 	renderer->base.surface_copy_content =
+ 		pixman_renderer_surface_copy_content;
+@@ -1272,6 +1634,9 @@
+ 	ec->renderer = &renderer->base;
+ 	ec->capabilities |= WESTON_CAP_ROTATION_ANY;
+ 	ec->capabilities |= WESTON_CAP_VIEW_CLIP_MASK;
++#ifdef HAVE_PIE_IOSURFACE
++	ec->capabilities |= WESTON_CAP_COLOR_REP;
++#endif
+ 
+ 	renderer->debug_binding =
+ 		weston_compositor_add_debug_binding(ec, KEY_R,
+@@ -1296,6 +1661,10 @@
+ 	wl_signal_init(&renderer->destroy_signal);
+ 
+ #ifdef HAVE_PIE_IOSURFACE
++	wl_list_init(&renderer->shadows);
++	wl_list_init(&renderer->waiting_surfaces);
++	renderer->retry_timer = wl_event_loop_add_timer(
++		wl_display_get_event_loop(ec->wl_display), pixman_retry_surfaces, renderer);
+ 	pixman_renderer_setup_iosurface(ec);
+ #endif
+ 
+--- a/libweston/surface-state.c
++++ b/libweston/surface-state.c
+@@ -32,6 +32,9 @@
+ /* Modified 2026-12-20: Apply child layout and carry offsets and surface state across failed acquires. */
+ /* Modified 2026-12-20: Keep buffer geometry deferred until an attachment applies after a failed acquire. */
+ /* Modified 2026-12-20: Defer cancelled attachments in commit order and consume offsets once. */
++/* Modified 2026-12-27: Redraw a surface when its colour representation changes and after a dropped
++ * commit. Keep the colour representation of a dropped commit back until the next buffer. Count
++ * geometry changes, also those between cached commits. */
+ /* Modified 2026-12-27: Finish waiting commits before a surface gets a new role. */
+ 
+ #include "config.h"
+@@ -185,6 +188,7 @@
+ 	state->release_point = 0;
+ 	state->iosurface_queued = false;
+ 	state->iosurface_acquire_failed = false;
++	state->iosurface_geometry_changed = false;
+ 
+ 	state->desired_protection = WESTON_HDCP_DISABLE;
+ 	state->protection_mode = WESTON_SURFACE_PROTECTION_MODE_RELAXED;
+@@ -466,9 +470,14 @@
+ 	WESTON_TRACE_ANNOTATE_FUNC(("surface state flow", &state->flow));
+ 	struct weston_view *view;
+ 	enum weston_surface_status status = state->status;
++	bool redraw = false;
+ 
+ 	assert(!surface->compositor->latched);
+ 
++	if (state->iosurface_geometry_changed) {
++		surface->iosurface_geometry_serial++;
++		state->iosurface_geometry_changed = false;
++	}
+ #ifdef HAVE_PIE_IOSURFACE
+ 	if (surface->iosurface_deferred_status) {
+ 		status |= surface->iosurface_deferred_status;
+@@ -513,6 +522,7 @@
+ 		surface->iosurface_deferred_status = status & WESTON_SURFACE_DIRTY_SIZE;
+ 		status &= ~WESTON_SURFACE_DIRTY_SIZE;
+ 	} else {
++		redraw = surface->iosurface_geometry_deferred;
+ 		surface->iosurface_geometry_deferred = false;
+ 	}
+ #endif
+@@ -535,7 +545,15 @@
+ 	/* wp_color_representation_v1.set_alpha_mode */
+ 	/* wp_color_representation_v1.set_coefficients_and_range */
+ 	/* wp_color_representation_v1.set_chroma_location */
+-	surface->color_representation = state->color_representation;
++#ifdef HAVE_PIE_IOSURFACE
++	if (!surface->iosurface_geometry_deferred)
++#endif
++	if (!weston_color_representation_equal(&surface->color_representation,
++					       &state->color_representation,
++					       WESTON_CR_COMPARISON_FLAG_NONE)) {
++		surface->color_representation = state->color_representation;
++		redraw = true;
++	}
+ 
+ 	/* wl_surface.attach */
+ 	if (status & WESTON_SURFACE_DIRTY_BUFFER) {
+@@ -565,6 +583,9 @@
+ 	assert(state->buffer_release_ref.buffer_release == NULL);
+ 
+ 	if (status & WESTON_SURFACE_DIRTY_SIZE) {
++		const struct weston_matrix old_matrix = surface->surface_to_buffer_matrix;
++		const int32_t old_width = surface->width, old_height = surface->height;
++
+ 		weston_surface_build_buffer_matrix(surface,
+ 						   &surface->surface_to_buffer_matrix);
+ 		weston_matrix_invert(&surface->buffer_to_surface_matrix,
+@@ -572,6 +593,9 @@
+ 		weston_surface_dirty_paint_nodes(surface,
+ 						 WESTON_PAINT_NODE_VIEW_DIRTY);
+ 		weston_surface_update_size(surface);
++		if (surface->width != old_width || surface->height != old_height ||
++		    memcmp(&surface->surface_to_buffer_matrix, &old_matrix, sizeof old_matrix) != 0)
++			surface->iosurface_geometry_serial++;
+ 	}
+ 
+ 	if ((status & (WESTON_SURFACE_DIRTY_BUFFER | WESTON_SURFACE_DIRTY_SIZE |
+@@ -598,6 +622,12 @@
+ 					       0, 0,
+ 					       surface->width, surface->height);
+ 	}
++	redraw = redraw && surface->buffer_ref.buffer;
++	if (redraw) {
++		pixman_region32_union_rect(&surface->damage, &surface->damage,
++					   0, 0, surface->width, surface->height);
++		weston_surface_dirty_paint_nodes(surface, WESTON_PAINT_NODE_BUFFER_DIRTY);
++	}
+ 	pixman_region32_clear(&state->damage_buffer);
+ 	pixman_region32_clear(&state->damage_surface);
+ 
+@@ -722,7 +752,7 @@
+ 
+ 	state->status = WESTON_SURFACE_CLEAN;
+ 
+-	return status;
++	return redraw ? status | WESTON_SURFACE_DIRTY_BUFFER : status;
+ }
+ 
+ static void
+@@ -895,6 +925,8 @@
+ 
+ 	dst->alpha_modifier = src->alpha_modifier;
+ 	dst->may_tear = src->may_tear;
++	dst->iosurface_geometry_changed |= src->iosurface_geometry_changed;
++	src->iosurface_geometry_changed = false;
+ 
+ 	dst->status |= src->status;
+ 	src->status = WESTON_SURFACE_CLEAN;
+@@ -1259,6 +1291,9 @@
+ 				state->update_time = cached->update_time;
+ 		}
+ #endif
++		if (memcmp(&sub->cached.buffer_viewport, &state->buffer_viewport,
++			   sizeof state->buffer_viewport) != 0)
++			sub->cached.iosurface_geometry_changed = true;
+ 		weston_surface_state_merge_from(&sub->cached,
+ 						state,
+ 						surface);
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -31,6 +31,8 @@
+ /* Modified 2026-12-20: Store the offset of dropped attachments. */
+ /* Modified 2026-12-20: Track the last committed buffer size and deferred buffer geometry. */
+ /* Modified 2026-12-22: Record the client buffer layouts to offer. */
++/* Modified 2026-12-27: Count the changes of a surface's buffer geometry. Track the format of the
++ * last committed buffer. */
+ 
+ #ifndef _WAYLAND_SYSTEM_COMPOSITOR_H_
+ #define _WAYLAND_SYSTEM_COMPOSITOR_H_
+@@ -2025,6 +2027,7 @@
+ 	bool fifo_wait;
+ 	bool iosurface_queued;
+ 	bool iosurface_acquire_failed;
++	bool iosurface_geometry_changed;
+ 
+ 	/* commit_timing_v1 */
+ 	struct weston_commit_timing_target update_time;
+@@ -2189,7 +2192,7 @@
+ 
+ 	uint64_t iosurface_commit_serial;
+ 
+-	uint64_t iosurface_reserved;
++	uint64_t iosurface_geometry_serial;
+ 
+ 	struct pie_iosurface_feedback *iosurface_feedback;
+ 
+@@ -2258,6 +2261,7 @@
+ 	bool iosurface_geometry_deferred;
+ 	int32_t iosurface_committed_width;
+ 	int32_t iosurface_committed_height;
++	const struct pixel_format_info *iosurface_committed_format;
+ };
+ 
+ struct weston_subsurface {
+--- a/libweston/color-representation.c
++++ b/libweston/color-representation.c
+@@ -22,6 +22,7 @@
+  * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  * SOFTWARE.
+  */
++/* Modified 2026-12-27: Check commits without a buffer against the last committed buffer. */
+ 
+ #include "config.h"
+ 
+@@ -183,7 +184,7 @@
+ 	const struct weston_surface_state *pend = &surface->pending;
+ 	const struct weston_color_representation *cr =
+ 		&pend->color_representation;
+-	struct weston_buffer *buffer = NULL;
++	const struct pixel_format_info *format = NULL;
+ 	bool format_is_yuv;
+ 
+ 	if (!surface->color_representation_resource)
+@@ -197,15 +198,21 @@
+ 	       cr->quant_range != WESTON_COLOR_QUANT_RANGE_UNSET);
+ 
+ 	if (pend->status & WESTON_SURFACE_DIRTY_BUFFER) {
+-		buffer = pend->buffer_ref.buffer;
++		if (pend->buffer_ref.buffer)
++			format = pend->buffer_ref.buffer->pixel_format;
++#ifdef HAVE_PIE_IOSURFACE
++	} else {
++		format = surface->iosurface_committed_format;
++#else
+ 	} else if (surface->buffer_ref.buffer) {
+-		buffer = surface->buffer_ref.buffer;
++		format = surface->buffer_ref.buffer->pixel_format;
++#endif
+ 	}
+ 
+-	if (!buffer)
++	if (!format)
+ 		return true;
+ 
+-	format_is_yuv = buffer->pixel_format->color_model == COLOR_MODEL_YUV;
++	format_is_yuv = format->color_model == COLOR_MODEL_YUV;
+ 	if ((format_is_yuv &&
+ 	     cr->matrix_coefficients == WESTON_COLOR_MATRIX_COEF_IDENTITY) ||
+ 	    (!format_is_yuv &&
+@@ -216,7 +223,7 @@
+ 			"Buffer format %s not compatible "
+ 			"with matrix coefficients %u",
+ 			wl_resource_get_id(surface->resource),
+-			buffer->pixel_format->drm_format_name,
++			format->drm_format_name,
+ 			cr->matrix_coefficients);
+ 		return false;
+ 	}
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -31,6 +31,7 @@
+ /* Modified 2026-12-20: Check commits without a buffer against the last committed buffer. */
+ /* Modified 2026-12-20: Distinguish detaches from geometry changes and discard cached attachments. */
+ /* Modified 2026-12-20: Accept an unset viewport source after viewport destruction. */
++/* Modified 2026-12-27: Track the format of the last committed buffer. */
+ 
+ #include "config.h"
+ 
+@@ -5411,6 +5412,7 @@
+ 	if (surface->pending.status & WESTON_SURFACE_DIRTY_BUFFER) {
+ 		surface->iosurface_committed_width = buffer ? buffer->width : 0;
+ 		surface->iosurface_committed_height = buffer ? buffer->height : 0;
++		surface->iosurface_committed_format = buffer ? buffer->pixel_format : NULL;
+ 	}
+ #endif
+ 

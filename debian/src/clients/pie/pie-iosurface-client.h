@@ -65,6 +65,11 @@ struct wl_buffer *
 pie_iosurface_create_buffer_unchecked(struct pie_iosurface *wi,
 					IOSurfaceRef surface);
 
+struct wl_buffer *
+pie_iosurface_create_ycbcr_buffer(struct pie_iosurface *wi, IOSurfaceRef surface,
+				    uint32_t matrix, uint32_t range,
+				    uint32_t chroma_location);
+
 struct pie_iosurface_timeline_v1 *
 pie_iosurface_import_timeline_port(struct pie_iosurface *wi,
 				     mach_port_t timeline_port);

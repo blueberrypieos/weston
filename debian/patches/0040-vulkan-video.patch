@@ -1,0 +1,1503 @@
+Description: Sample client IOSurfaces with video formats in the Vulkan renderer
+ Import each plane of a YCbCr IOSurface as an image. Convert the samples to
+ RGB in the fragment shader with the matrix and range of the surface or the
+ buffer. Convert NV15, NV20 and P030 on the CPU, into one image for each
+ matrix and range in use. Offer RGB565, 2101010 and 16-bit floating-point
+ formats. Count each texture of a buffer in the limits.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-24
+---
+--- a/libweston/renderer-vulkan/meson.build
++++ b/libweston/renderer-vulkan/meson.build
+@@ -1,4 +1,5 @@
+ # Modified 2026-12-18: Link IOSurface and CoreFoundation on PIE. Name the module with the plugin suffix.
++# Modified 2026-12-24: Build the pixel conversion.
+ if not get_option('renderer-vulkan')
+ 	subdir_done()
+ endif
+@@ -40,6 +41,7 @@
+ 	dep_vertex_clipping
+ ]
+ if is_darwin
++	srcs_renderer_vulkan += '../../debian/src/libweston/pie-convert.c'
+ 	deps_renderer_vulkan += [
+ 		dependency('IOSurface'),
+ 		declare_dependency(link_args: [ '-framework', 'CoreFoundation' ]),
+--- a/libweston/renderer-vulkan/vulkan-pipeline.c
++++ b/libweston/renderer-vulkan/vulkan-pipeline.c
+@@ -31,6 +31,7 @@
+  * SOFTWARE.
+  */
+ /* Modified 2026-12-18: Return no pipeline when the driver or the host cannot create one. */
++/* Modified 2026-12-24: Bind three textures and pass the clamp constant. */
+ 
+ #include "config.h"
+ 
+@@ -64,6 +65,7 @@
+ 	uint32_t c_variant;
+ 	uint32_t c_input_is_premult;
+ 	uint32_t c_green_tint;
++	uint32_t c_clamp;
+ };
+ 
+ static VkResult create_graphics_pipeline(struct vulkan_renderer *vr,
+@@ -99,11 +101,13 @@
+ 		req->variant,
+ 		req->input_is_premult,
+ 		req->green_tint,
++		req->clamp,
+ 	};
+ 	const VkSpecializationMapEntry fsc_entries[] = {
+ 		{ 0, offsetof(struct fs_specialization_consts, c_variant), sizeof(fsc.c_variant) },
+ 		{ 1, offsetof(struct fs_specialization_consts, c_input_is_premult), sizeof(fsc.c_input_is_premult) },
+ 		{ 2, offsetof(struct fs_specialization_consts, c_green_tint), sizeof(fsc.c_green_tint) },
++		{ 3, offsetof(struct fs_specialization_consts, c_clamp), sizeof(fsc.c_clamp) },
+ 	};
+ 	const VkSpecializationInfo fs_specialization = {
+ 		.mapEntryCount = ARRAY_LENGTH(fsc_entries),
+@@ -324,18 +328,17 @@
+ 		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+ 	};
+ 
+-	const VkDescriptorSetLayoutBinding fs_sampler_layout_binding = {
+-		.binding = 2,
+-		.descriptorCount = 1,
+-		.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+-		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+-	};
+-
+-	const VkDescriptorSetLayoutBinding bindings[] = {
++	VkDescriptorSetLayoutBinding bindings[2 + VULKAN_SHADER_TEXTURES] = {
+ 		vs_ubo_layout_binding,
+ 		fs_ubo_layout_binding,
+-		fs_sampler_layout_binding,
+ 	};
++	for (uint32_t i = 2; i < ARRAY_LENGTH(bindings); i++)
++		bindings[i] = (VkDescriptorSetLayoutBinding) {
++			.binding = i,
++			.descriptorCount = 1,
++			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++		};
+ 	const VkDescriptorSetLayoutCreateInfo layout_info = {
+ 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+ 		.bindingCount = ARRAY_LENGTH(bindings),
+--- a/libweston/renderer-vulkan/vulkan-renderer-internal.h
++++ b/libweston/renderer-vulkan/vulkan-renderer-internal.h
+@@ -32,6 +32,7 @@
+ /* Modified 2026-12-18: Add the IOSurface and timeline semaphore extensions and the render timeline. */
+ /* Modified 2026-12-18: Count memory allocations, record renderer failures and stop on device loss. */
+ /* Modified 2026-12-20: Record a rejected render point until earlier work retires. */
++/* Modified 2026-12-24: Add the YCbCr pipeline variants and the clamp of floating-point colours. */
+ 
+ #ifndef VULKAN_RENDERER_INTERNAL_H
+ #define VULKAN_RENDERER_INTERNAL_H
+@@ -110,6 +111,8 @@
+ 	PIPELINE_VARIANT_RGBX     = 2,
+ 	PIPELINE_VARIANT_SOLID    = 3,
+ 	PIPELINE_VARIANT_EXTERNAL = 4,
++	PIPELINE_VARIANT_Y_UV     = 5,
++	PIPELINE_VARIANT_Y_U_V    = 6,
+ };
+ 
+ struct vulkan_pipeline_requirements
+@@ -119,6 +122,7 @@
+ 	bool input_is_premult:1;
+ 	bool blend:1;
+ 	bool green_tint:1;
++	bool clamp:1;
+ 	VkRenderPass renderpass;
+ };
+ 
+@@ -129,8 +133,13 @@
+ 	struct weston_matrix surface_to_buffer;
+ 	float paint_node_alpha;
+ 	float unicolor[4];
++	float yuv_to_rgb[3][4];
++	float chroma_scale[2];
+ };
+ 
++/* Keep in sync with vulkan_fragment_shader.frag. */
++#define VULKAN_SHADER_TEXTURES 3
++
+ 
+ /* Keep the following in sync with vertex.glsl. */
+ enum vulkan_shader_texcoord_input {
+--- a/libweston/renderer-vulkan/vulkan-renderer.c
++++ b/libweston/renderer-vulkan/vulkan-renderer.c
+@@ -46,6 +46,8 @@
+ /* Modified 2026-12-20: Reuse pending IOSurface copies. */
+ /* Modified 2026-12-22: Offer tiled client IOSurfaces and sample them directly. */
+ /* Modified 2026-12-23: Redraw the whole output in a render pass with a load op of DONT_CARE. */
++/* Modified 2026-12-24: Sample the planes of client YCbCr IOSurfaces and convert them in the shader.
++ * Offer RGB565, 2101010 and 16-bit floating-point IOSurfaces. */
+ 
+ #include "config.h"
+ 
+@@ -92,7 +94,9 @@
+ #include <IOSurface/IOSurfaceRef.h>
+ #include <IOSurface/IOSurfacePIE.h>
+ #include <vulkan/vulkan_pie.h>
++#include "color-representation.h"
+ #include "iosurface-buffer.h"
++#include "pie-convert.h"
+ #endif
+ 
+ #ifndef HAVE_PIE_IOSURFACE
+@@ -289,9 +293,18 @@
+ 	uint64_t copied_repaint;
+ 	VkImage iosurface_image;
+ 	VkDeviceMemory iosurface_memory;
++	struct vulkan_chroma_image {
++		VkImage iosurface_image;
++		VkDeviceMemory iosurface_memory;
++		struct vulkan_renderer_texture_image texture;
++	} chroma[VULKAN_SHADER_TEXTURES - 1];
++	bool converted;
++	enum weston_color_matrix_coef converted_matrix;
++	enum weston_color_quant_range converted_range;
+ 	bool iosurface_ready;
+ 	uint64_t copy_point;
+ 	bool iosurface_upload;
++	uint64_t uploaded_commits;
+ 	bool iosurface_sampled;
+ 	unsigned int upload_failures;
+ 	uint64_t acquired_repaint;
+@@ -336,6 +349,153 @@
+ 	       vs->iosurface_dropped_serial == vs->surface->iosurface_commit_serial;
+ }
+ 
++#define VIEW(red, green) { VK_COMPONENT_SWIZZLE_##red, VK_COMPONENT_SWIZZLE_##green, \
++			   VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE }
++
++static const struct iosurface_video_format {
++	uint32_t format;
++	enum vulkan_pipeline_texture_variant variant;
++	bool ten_bit;
++	struct {
++		uint32_t format;
++		uint8_t plane, x_shift, y_shift;
++		VkComponentMapping view;
++	} images[VULKAN_SHADER_TEXTURES];
++} iosurface_video_formats[] = {
++	{ DRM_FORMAT_NV12, PIPELINE_VARIANT_Y_UV, false,
++	  { { DRM_FORMAT_R8, 0, 0, 0 }, { DRM_FORMAT_GR88, 1, 1, 1 } } },
++	{ DRM_FORMAT_NV16, PIPELINE_VARIANT_Y_UV, false,
++	  { { DRM_FORMAT_R8, 0, 0, 0 }, { DRM_FORMAT_GR88, 1, 1, 0 } } },
++	{ DRM_FORMAT_P010, PIPELINE_VARIANT_Y_UV, true,
++	  { { DRM_FORMAT_R16, 0, 0, 0 }, { DRM_FORMAT_GR1616, 1, 1, 1 } } },
++	{ DRM_FORMAT_YUV420, PIPELINE_VARIANT_Y_U_V, false,
++	  { { DRM_FORMAT_R8, 0, 0, 0 }, { DRM_FORMAT_R8, 1, 1, 1 }, { DRM_FORMAT_R8, 2, 1, 1 } } },
++	{ DRM_FORMAT_YUYV, PIPELINE_VARIANT_Y_UV, false,
++	  { { DRM_FORMAT_GR88, 0, 0, 0 }, { DRM_FORMAT_ABGR8888, 0, 1, 0, VIEW(G, A) } } },
++	{ DRM_FORMAT_UYVY, PIPELINE_VARIANT_Y_UV, false,
++	  { { DRM_FORMAT_GR88, 0, 0, 0, VIEW(G, G) }, { DRM_FORMAT_ABGR8888, 0, 1, 0, VIEW(R, B) } } },
++};
++
++#undef VIEW
++
++struct iosurface_image {
++	const struct pixel_format_info *info;
++	uint32_t width, height;
++	int plane;
++	VkComponentMapping view;
++	uint32_t pitch;
++	uint64_t offset;
++};
++
++static const struct iosurface_video_format *
++iosurface_video_format(uint32_t format)
++{
++	for (unsigned int i = 0; i < ARRAY_LENGTH(iosurface_video_formats); i++)
++		if (iosurface_video_formats[i].format == format)
++			return &iosurface_video_formats[i];
++	return NULL;
++}
++
++static unsigned int
++iosurface_format_images(const struct pixel_format_info *info, uint32_t width, uint32_t height,
++			struct iosurface_image images[VULKAN_SHADER_TEXTURES])
++{
++	const struct iosurface_video_format *video = iosurface_video_format(info->format);
++	unsigned int count = 0;
++
++	if (!video) {
++		if (info->color_model == COLOR_MODEL_YUV)
++			info = pie_convert_target_format(info->format) ?
++			       pixel_format_get_info(DRM_FORMAT_XRGB8888) : NULL;
++		if (!info || info->vulkan_format == VK_FORMAT_UNDEFINED || !info->bpp)
++			return 0;
++		images[0] = (struct iosurface_image) {
++			.info = info,
++			.width = width,
++			.height = height,
++			.plane = -1,
++		};
++		return 1;
++	}
++	for (; count < VULKAN_SHADER_TEXTURES && video->images[count].format; count++)
++		images[count] = (struct iosurface_image) {
++			.info = pixel_format_get_info(video->images[count].format),
++			.width = (width + (1U << video->images[count].x_shift) - 1) >>
++				 video->images[count].x_shift,
++			.height = (height + (1U << video->images[count].y_shift) - 1) >>
++				  video->images[count].y_shift,
++			.plane = video->images[count].plane,
++			.view = video->images[count].view,
++		};
++	return count;
++}
++
++static bool
++iosurface_converted(const struct pixel_format_info *info)
++{
++	return info->color_model == COLOR_MODEL_YUV && !iosurface_video_format(info->format);
++}
++
++static unsigned int
++iosurface_buffer_images(const struct weston_buffer *buffer,
++			struct iosurface_image images[VULKAN_SHADER_TEXTURES])
++{
++	const struct pie_iosurface_buffer *iosurface = buffer->iosurface;
++	unsigned int count = iosurface_format_images(buffer->pixel_format, buffer->width,
++						     buffer->height, images);
++
++	for (unsigned int i = 0; i < count; i++) {
++		if (iosurface_converted(buffer->pixel_format)) {
++			images[i].pitch = images[i].width * 4;
++		} else {
++			unsigned int plane = MAX(images[i].plane, 0);
++
++			images[i].pitch = iosurface->pitches[plane];
++			images[i].offset = iosurface->offsets[plane];
++		}
++	}
++	return count;
++}
++
++static void
++iosurface_shader_colour(struct vulkan_pipeline_config *pconf, struct weston_surface *surface,
++			const struct weston_buffer *buffer)
++{
++	const struct iosurface_video_format *video = iosurface_video_format(buffer->pixel_format->format);
++	struct weston_color_representation_matrix cr;
++	struct weston_color_representation color;
++	struct iosurface_image images[VULKAN_SHADER_TEXTURES];
++	float offset[3], scale = 1.0f;
++
++	if (!video)
++		return;
++	color = pie_iosurface_color_representation(surface, buffer);
++	weston_get_color_representation_matrix(surface->compositor, color.matrix_coefficients,
++					       color.quant_range, &cr);
++	for (int i = 0; i < 3; i++)
++		offset[i] = cr.offset.el[i];
++	if (video->ten_bit && color.quant_range == WESTON_COLOR_QUANT_RANGE_FULL) {
++		scale = 65535.0f / (1023.0f * 64.0f);
++		offset[1] = offset[2] = 512.0f / 1023.0f;
++	} else if (video->ten_bit) {
++		scale = 65535.0f / (255.0f * 256.0f);
++	}
++	for (int row = 0; row < 3; row++) {
++		pconf->yuv_to_rgb[row][3] = 0.0f;
++		for (int col = 0; col < 3; col++) {
++			float factor = cr.matrix.col[col].el[row];
++
++			pconf->yuv_to_rgb[row][col] = factor * scale;
++			pconf->yuv_to_rgb[row][3] -= factor * offset[col];
++		}
++	}
++	iosurface_format_images(buffer->pixel_format, buffer->width, buffer->height, images);
++	pconf->chroma_scale[0] = (float)buffer->width /
++				 (images[1].width << video->images[1].x_shift);
++	pconf->chroma_scale[1] = (float)buffer->height /
++				 (images[1].height << video->images[1].y_shift);
++}
++
+ #endif
+ 
+ struct vs_ubo {
+@@ -346,6 +506,9 @@
+ struct fs_ubo {
+ 	float unicolor[4];
+ 	float paint_node_alpha;
++	float padding[3];
++	float yuv_to_rgb[3][4];
++	float chroma_scale[2];
+ };
+ 
+ #ifndef HAVE_PIE_IOSURFACE
+@@ -689,6 +852,23 @@
+ }
+ #endif
+ 
++#ifdef HAVE_PIE_IOSURFACE
++static void
++destroy_iosurface_images(struct vulkan_renderer *vr, struct vulkan_buffer_state *vb)
++{
++	destroy_texture_image(vr, &vb->texture);
++	destroy_image(vr, vb->iosurface_image, VK_NULL_HANDLE, vb->iosurface_memory);
++	vb->iosurface_image = VK_NULL_HANDLE;
++	vb->iosurface_memory = VK_NULL_HANDLE;
++	for (unsigned int i = 0; i < ARRAY_LENGTH(vb->chroma); i++) {
++		destroy_texture_image(vr, &vb->chroma[i].texture);
++		destroy_image(vr, vb->chroma[i].iosurface_image, VK_NULL_HANDLE,
++			      vb->chroma[i].iosurface_memory);
++	}
++	memset(vb->chroma, 0, sizeof(vb->chroma));
++}
++#endif
++
+ static void
+ destroy_buffer_state(struct vulkan_buffer_state *vb)
+ {
+@@ -700,10 +880,10 @@
+ 
+ 	destroy_sampler(vr->dev, vb->sampler_linear);
+ 	destroy_sampler(vr->dev, vb->sampler_nearest);
++#ifndef HAVE_PIE_IOSURFACE
+ 	destroy_texture_image(vr, &vb->texture);
+-
+-#ifdef HAVE_PIE_IOSURFACE
+-	destroy_image(vr, vb->iosurface_image, VK_NULL_HANDLE, vb->iosurface_memory);
++#else
++	destroy_iosurface_images(vr, vb);
+ 	if (vb->iosurface_buffer) {
+ 		wl_list_remove(&vb->cache_link);
+ 		vr->iosurface_bytes -= vb->texture_bytes;
+@@ -1055,7 +1235,7 @@
+ 		},
+ 		{
+ 			.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+-			.descriptorCount = 1 * base_count,
++			.descriptorCount = VULKAN_SHADER_TEXTURES * base_count,
+ 		},
+ 	};
+ 
+@@ -1143,7 +1323,7 @@
+ 		      VkDeviceSize vs_ubo_offset,
+ 		      VkBuffer fs_ubo_buffer,
+ 		      VkDeviceSize fs_ubo_offset,
+-		      VkImageView image_view,
++		      const VkImageView *image_views,
+ 		      VkSampler sampler,
+ 		      VkDescriptorSet *descriptor_set)
+ {
+@@ -1159,16 +1339,19 @@
+ 		.range = sizeof(struct fs_ubo),
+ 	};
+ 
+-	const VkDescriptorImageInfo image_info = {
+-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-		.imageView = image_view,
+-		.sampler = sampler,
+-	};
++	VkDescriptorImageInfo image_info[VULKAN_SHADER_TEXTURES];
++
++	for (unsigned int i = 0; i < VULKAN_SHADER_TEXTURES; i++)
++		image_info[i] = (VkDescriptorImageInfo) {
++			.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++			.imageView = image_views[i],
++			.sampler = sampler,
++		};
+ 
+ 	if (!get_descriptor_set(vr, fr, descriptor_set_layout, descriptor_set))
+ 		return false;
+ 
+-	const VkWriteDescriptorSet descriptor_writes[] = {
++	VkWriteDescriptorSet descriptor_writes[2 + VULKAN_SHADER_TEXTURES] = {
+ 		{
+ 			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+ 			.dstSet = *descriptor_set,
+@@ -1187,16 +1370,17 @@
+ 			.descriptorCount = 1,
+ 			.pBufferInfo = &fs_ubo_info,
+ 		},
+-		{
++	};
++	for (unsigned int i = 0; i < VULKAN_SHADER_TEXTURES; i++)
++		descriptor_writes[2 + i] = (VkWriteDescriptorSet) {
+ 			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+ 			.dstSet = *descriptor_set,
+-			.dstBinding = 2,
++			.dstBinding = 2 + i,
+ 			.dstArrayElement = 0,
+ 			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+ 			.descriptorCount = 1,
+-			.pImageInfo = &image_info,
+-		},
+-	};
++			.pImageInfo = &image_info[i],
++		};
+ 
+ 	vkUpdateDescriptorSets(vr->dev, ARRAY_LENGTH(descriptor_writes), descriptor_writes, 0, NULL);
+ 	return true;
+@@ -1598,7 +1782,8 @@
+ }
+ 
+ static VkResult
+-try_create_image_view(VkDevice device, VkImage image, VkFormat format, VkImageView *image_view)
++try_create_mapped_view(VkDevice device, VkImage image, VkFormat format,
++		       const VkComponentMapping *components, VkImageView *image_view)
+ {
+ 	VkResult result;
+ 
+@@ -1607,6 +1792,7 @@
+ 		.image = image,
+ 		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+ 		.format = format,
++		.components = *components,
+ 		.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+ 		.subresourceRange.baseMipLevel = 0,
+ 		.subresourceRange.levelCount = 1,
+@@ -1620,6 +1806,13 @@
+ 	return result;
+ }
+ 
++static VkResult
++try_create_image_view(VkDevice device, VkImage image, VkFormat format, VkImageView *image_view)
++{
++	return try_create_mapped_view(device, image, format,
++				      &(const VkComponentMapping) { 0 }, image_view);
++}
++
+ static void
+ create_image_view(VkDevice device, VkImage image, VkFormat format, VkImageView *image_view)
+ {
+@@ -1911,6 +2104,8 @@
+ 	case PIPELINE_VARIANT_EXTERNAL:
+ 		return true;
+ 	case PIPELINE_VARIANT_RGBX:
++	case PIPELINE_VARIANT_Y_UV:
++	case PIPELINE_VARIANT_Y_U_V:
+ 		return false;
+ 	case PIPELINE_VARIANT_NONE:
+ 	default:
+@@ -1964,6 +2159,14 @@
+ 	for (int i = 0; i < 4; i++)
+ 		pconf->unicolor[i] = vb->color[i];
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (buffer->type == WESTON_BUFFER_IOSURFACE) {
++		pconf->req.clamp =
++			buffer->pixel_format->component_type == PIXEL_COMPONENT_TYPE_FLOAT;
++		iosurface_shader_colour(pconf, pnode->surface, buffer);
++	}
++#endif
++
+ 	return true;
+ }
+ 
+@@ -2349,7 +2552,7 @@
+ 	}
+ 
+ 	VkSampler sampler;
+-	VkImageView image_view;
++	VkImageView image_views[VULKAN_SHADER_TEXTURES];
+ 	struct vs_ubo vs_ubo;
+ 	struct fs_ubo fs_ubo = { .paint_node_alpha = pconf.paint_node_alpha };
+ 	VkBuffer vs_ubo_buffer, fs_ubo_buffer;
+@@ -2359,6 +2562,8 @@
+ 	memcpy(vs_ubo.surface_to_buffer, pconf.surface_to_buffer.M.colmaj,
+ 	       sizeof(vs_ubo.surface_to_buffer));
+ 	memcpy(fs_ubo.unicolor, pconf.unicolor, sizeof(fs_ubo.unicolor));
++	memcpy(fs_ubo.yuv_to_rgb, pconf.yuv_to_rgb, sizeof(fs_ubo.yuv_to_rgb));
++	memcpy(fs_ubo.chroma_scale, pconf.chroma_scale, sizeof(fs_ubo.chroma_scale));
+ 	if (!frame_write_uniforms(vr, fr, &vs_ubo, sizeof(vs_ubo),
+ 				  &vs_ubo_buffer, &vs_ubo_offset) ||
+ 	    !frame_write_uniforms(vr, fr, &fs_ubo, sizeof(fs_ubo),
+@@ -2368,16 +2573,23 @@
+ 	}
+ 
+ 	if (vb->texture.image_view) {
+-		image_view = vb->texture.image_view;
++		image_views[0] = vb->texture.image_view;
+ 		sampler = pnode->needs_filtering ? vb->sampler_linear : vb->sampler_nearest;
+ 	} else {
+-		image_view = vr->dummy.image.image_view;
++		image_views[0] = vr->dummy.image.image_view;
+ 		sampler = vr->dummy.sampler;
+ 	}
++	for (int i = 1; i < VULKAN_SHADER_TEXTURES; i++) {
++		image_views[i] = image_views[0];
++#ifdef HAVE_PIE_IOSURFACE
++		if (i < vb->num_textures)
++			image_views[i] = vb->chroma[i - 1].texture.image_view;
++#endif
++	}
+ 	if (!create_descriptor_set(vr, fr, &pipeline->descriptor_set_layout,
+ 				   vs_ubo_buffer, vs_ubo_offset,
+ 				   fs_ubo_buffer, fs_ubo_offset,
+-				   image_view, sampler,
++				   image_views, sampler,
+ 				   &vb->descriptor_set)) {
+ 		defer_or_fail(vr, pnode, &repaint);
+ 		goto out;
+@@ -2654,12 +2866,15 @@
+ 	};
+ 
+ 	struct vulkan_renderer_frame_vbuf *vbuf = get_vertex_buffer(vr, fr, sizeof(position));
++	const VkImageView image_views[VULKAN_SHADER_TEXTURES] = {
++		border->texture.image_view, border->texture.image_view, border->texture.image_view,
++	};
+ 
+ 	pipeline = vulkan_renderer_get_pipeline(vr, &pconf->req);
+ 	if (!vbuf || !pipeline ||
+ 	    !create_descriptor_set(vr, fr, &pipeline->descriptor_set_layout,
+ 				   border->vs_ubo_buffer, 0, border->fs_ubo_buffer, 0,
+-				   border->texture.image_view, border->sampler,
++				   image_views, border->sampler,
+ 				   &border->descriptor_set)) {
+ 		vr->frame_failed = true;
+ 		return;
+@@ -3083,10 +3298,12 @@
+ 		buffer = vs->buffer_ref.buffer;
+ 		if (!vb || !vb->iosurface_upload || !buffer ||
+ 		    buffer->type != WESTON_BUFFER_IOSURFACE || buffer->direct_display ||
+-		    vb->texture_mark != vr->texture_mark ||
+-		    (vs->iosurface_copied_id == vb->id &&
+-		     vs->iosurface_copied_serial == surface->iosurface_commit_serial))
++		    vb->texture_mark != vr->texture_mark)
+ 			continue;
++		if (vb->iosurface_ready && vb->uploaded_commits == buffer->iosurface->commits) {
++			vs->iosurface_dropped = false;
++			continue;
++		}
+ 		if (iosurface_dropped(vs) && iosurface_now_ms() < vs->iosurface_retry_ms) {
+ 			schedule_upload_retry(vr, vs->iosurface_retry_ms);
+ 			continue;
+@@ -3095,9 +3312,8 @@
+ 		if (upload_iosurface(vr, vb, buffer)) {
+ 			vb->upload_failures = 0;
+ 			vb->iosurface_ready = true;
++			vb->uploaded_commits = buffer->iosurface->commits;
+ 			vs->iosurface_dropped = false;
+-			vs->iosurface_copied_id = vb->id;
+-			vs->iosurface_copied_serial = surface->iosurface_commit_serial;
+ 		} else if (!iosurface_dropped(vs) &&
+ 			   ++vb->upload_failures < IOSURFACE_UPLOAD_FAILURE_LIMIT) {
+ 			return false;
+@@ -3119,6 +3335,65 @@
+ 	return true;
+ }
+ 
++static struct vulkan_renderer_texture_image *
++buffer_texture(struct vulkan_buffer_state *vb, unsigned int i)
++{
++	return i ? &vb->chroma[i - 1].texture : &vb->texture;
++}
++
++static void
++copy_iosurface_image(struct vulkan_renderer *vr, VkCommandBuffer cmd_buffer,
++		     VkImage from, VkImage to, bool ready, uint32_t width, uint32_t height)
++{
++	const VkImageCopy region = {
++		.srcSubresource = {
++			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++			.layerCount = 1,
++		},
++		.dstSubresource = {
++			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++			.layerCount = 1,
++		},
++		.extent = { width, height, 1 },
++	};
++
++	transition_image_layout(cmd_buffer, from,
++				VK_IMAGE_LAYOUT_GENERAL,
++				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++				VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++				VK_PIPELINE_STAGE_TRANSFER_BIT,
++				0, VK_ACCESS_TRANSFER_READ_BIT,
++				vr->foreign_queue_family, vr->queue_family);
++	transition_image_layout(cmd_buffer, to,
++				ready ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
++					VK_IMAGE_LAYOUT_UNDEFINED,
++				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++				VK_PIPELINE_STAGE_TRANSFER_BIT,
++				VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++				VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
++
++	vkCmdCopyImage(cmd_buffer,
++		       from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++		       to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		       1, &region);
++
++	transition_image_layout(cmd_buffer, from,
++				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++				VK_IMAGE_LAYOUT_GENERAL,
++				VK_PIPELINE_STAGE_TRANSFER_BIT,
++				VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++				VK_ACCESS_TRANSFER_READ_BIT, 0,
++				vr->queue_family, vr->foreign_queue_family);
++	transition_image_layout(cmd_buffer, to,
++				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++				VK_PIPELINE_STAGE_TRANSFER_BIT,
++				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
++				VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
++}
++
+ static void
+ prepare_iosurface_textures(struct weston_output *output, VkCommandBuffer cmd_buffer)
+ {
+@@ -3133,8 +3408,10 @@
+ 		struct vulkan_surface_state *vs;
+ 		struct vulkan_buffer_state *vb;
+ 		struct weston_buffer *buffer;
++		struct iosurface_image images[VULKAN_SHADER_TEXTURES];
+ 		struct iosurface_copy *copy;
+ 		VkImage *acquired;
++		unsigned int count, i;
+ 
+ 		if (pnode->plane != &output->primary_plane || pnode->draw_solid)
+ 			continue;
+@@ -3149,24 +3426,27 @@
+ 		    vb->texture_mark != vr->texture_mark)
+ 			continue;
+ 
++		count = iosurface_buffer_images(buffer, images);
+ 		if (vb->iosurface_sampled) {
+ 			if (vb->acquired_repaint == vr->repaint_serial)
+ 				continue;
+-			acquired = wl_array_add(&vr->iosurface_acquired, sizeof(*acquired));
++			acquired = wl_array_add(&vr->iosurface_acquired, count * sizeof(*acquired));
+ 			if (!acquired) {
+ 				vb->texture_mark = 0;
+ 				retry_after_memory_failure(vr);
+ 				continue;
+ 			}
+-			*acquired = vb->texture.image;
+ 			vb->acquired_repaint = vr->repaint_serial;
+-			transition_image_layout(cmd_buffer, vb->texture.image,
+-						VK_IMAGE_LAYOUT_GENERAL,
+-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-						VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+-						VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-						0, VK_ACCESS_SHADER_READ_BIT,
+-						vr->foreign_queue_family, vr->queue_family);
++			for (i = 0; i < count; i++) {
++				acquired[i] = buffer_texture(vb, i)->image;
++				transition_image_layout(cmd_buffer, acquired[i],
++							VK_IMAGE_LAYOUT_GENERAL,
++							VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++							VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++							VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++							0, VK_ACCESS_SHADER_READ_BIT,
++							vr->foreign_queue_family, vr->queue_family);
++			}
+ 			continue;
+ 		}
+ 
+@@ -3184,54 +3464,11 @@
+ 		}
+ 		*copy = (struct iosurface_copy) { vs, vb, surface->iosurface_commit_serial };
+ 		vb->copied_repaint = vr->repaint_serial;
+-
+-		transition_image_layout(cmd_buffer, vb->iosurface_image,
+-					VK_IMAGE_LAYOUT_GENERAL,
+-					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-					VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+-					VK_PIPELINE_STAGE_TRANSFER_BIT,
+-					0, VK_ACCESS_TRANSFER_READ_BIT,
+-					vr->foreign_queue_family, vr->queue_family);
+-		transition_image_layout(cmd_buffer, vb->texture.image,
+-					vb->iosurface_ready ?
+-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
+-						VK_IMAGE_LAYOUT_UNDEFINED,
+-					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-					VK_PIPELINE_STAGE_TRANSFER_BIT,
+-					VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+-					VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
+-
+-		const VkImageCopy region = {
+-			.srcSubresource = {
+-				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+-				.layerCount = 1,
+-			},
+-			.dstSubresource = {
+-				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+-				.layerCount = 1,
+-			},
+-			.extent = { buffer->width, buffer->height, 1 },
+-		};
+-		vkCmdCopyImage(cmd_buffer,
+-			       vb->iosurface_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-			       vb->texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-			       1, &region);
+-
+-		transition_image_layout(cmd_buffer, vb->iosurface_image,
+-					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-					VK_IMAGE_LAYOUT_GENERAL,
+-					VK_PIPELINE_STAGE_TRANSFER_BIT,
+-					VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+-					VK_ACCESS_TRANSFER_READ_BIT, 0,
+-					vr->queue_family, vr->foreign_queue_family);
+-		transition_image_layout(cmd_buffer, vb->texture.image,
+-					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-					VK_PIPELINE_STAGE_TRANSFER_BIT,
+-					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+-					VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+-					VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
++		for (i = 0; i < count; i++)
++			copy_iosurface_image(vr, cmd_buffer,
++					     i ? vb->chroma[i - 1].iosurface_image : vb->iosurface_image,
++					     buffer_texture(vb, i)->image, vb->iosurface_ready,
++					     images[i].width, images[i].height);
+ 	}
+ }
+ 
+@@ -3271,7 +3508,7 @@
+ 		    pixman_region32_t *damage)
+ {
+ 	struct weston_paint_node *pnode;
+-	uint32_t used = 0, skipped = 0;
++	uint32_t used = 0, skipped = 0, count;
+ 	pixman_region32_t drawn;
+ 
+ 	pixman_region32_init(&drawn);
+@@ -3295,12 +3532,13 @@
+ 		pixman_region32_intersect(&drawn, &pnode->visible, damage);
+ 		if (!pixman_region32_not_empty(&drawn))
+ 			continue;
+-		if (used == vr->frame_texture_limit) {
++		count = MAX(vb->num_textures, 1);
++		if (count > vr->frame_texture_limit - used) {
+ 			skipped++;
+ 			continue;
+ 		}
+ 		vb->texture_mark = vr->texture_mark;
+-		used++;
++		used += count;
+ 	}
+ 	pixman_region32_fini(&drawn);
+ 	if (skipped)
+@@ -3960,7 +4198,9 @@
+ 
+ 	assert(pixels);
+ 
+-	if (!src_stride || src_stride == row)
++	if (pixels == texture->staging_map)
++		;
++	else if (!src_stride || src_stride == row)
+ 		memcpy(texture->staging_map, pixels, (size_t)image_size);
+ 	else
+ 		for (uint32_t y = 0; y < buffer_height; y++)
+@@ -4216,8 +4456,8 @@
+ 	struct vulkan_buffer_state *vb =
+ 		container_of(listener, struct vulkan_buffer_state, destroy_listener);
+ 
+-	assert(vb == buffer->renderer_private);
+-	buffer->renderer_private = NULL;
++	if (vb == buffer->renderer_private)
++		buffer->renderer_private = NULL;
+ 
+ 	destroy_buffer_state(vb);
+ }
+@@ -4465,10 +4705,11 @@
+ #ifdef HAVE_PIE_IOSURFACE
+ static VkResult
+ create_modifier_image(struct vulkan_renderer *vr, VkFormat format, uint64_t modifier,
+-		      uint32_t width, uint32_t height, uint32_t stride,
++		      uint32_t width, uint32_t height, uint32_t stride, uint64_t offset,
+ 		      VkImageUsageFlags usage, VkImage *image)
+ {
+ 	const VkSubresourceLayout plane = {
++		.offset = offset,
+ 		.rowPitch = stride,
+ 	};
+ 	const VkImageDrmFormatModifierExplicitCreateInfoEXT layout = {
+@@ -4496,17 +4737,20 @@
+ }
+ 
+ static bool
+-import_iosurface(struct vulkan_renderer *vr, IOSurfaceRef surface,
+-		 VkFormat format, VkImageUsageFlags usage,
+-		 VkImage *image, VkDeviceMemory *memory)
+-{
++import_iosurface_image(struct vulkan_renderer *vr, IOSurfaceRef surface,
++		       const struct iosurface_image *from, VkImageUsageFlags usage,
++		       VkImage *image, VkDeviceMemory *memory)
++{
++	const VkIOSurfacePlaneInfoPIE plane = {
++		.sType = VK_STRUCTURE_TYPE_IOSURFACE_PLANE_INFO_PIE,
++		.plane = MAX(from->plane, 0),
++	};
+ 	VkMemoryRequirements req;
+ 
+ 	*image = VK_NULL_HANDLE;
+ 	*memory = VK_NULL_HANDLE;
+-	if (create_modifier_image(vr, format, IOSurfacePIEGetDRMModifier(surface),
+-				  IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+-				  IOSurfaceGetBytesPerRow(surface),
++	if (create_modifier_image(vr, from->info->vulkan_format, IOSurfacePIEGetDRMModifier(surface),
++				  from->width, from->height, from->pitch, from->offset,
+ 				  usage, image) != VK_SUCCESS) {
+ 		*image = VK_NULL_HANDLE;
+ 		return false;
+@@ -4518,6 +4762,7 @@
+ 
+ 	const VkMemoryDedicatedAllocateInfo dedicated = {
+ 		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++		.pNext = from->plane >= 0 ? &plane : NULL,
+ 		.image = *image,
+ 	};
+ 	const VkImportMemoryIOSurfaceInfoPIE import = {
+@@ -4549,6 +4794,22 @@
+ }
+ 
+ static bool
++import_iosurface(struct vulkan_renderer *vr, IOSurfaceRef surface,
++		 const struct pixel_format_info *info, VkImageUsageFlags usage,
++		 VkImage *image, VkDeviceMemory *memory)
++{
++	const struct iosurface_image from = {
++		.info = info,
++		.width = IOSurfaceGetWidth(surface),
++		.height = IOSurfaceGetHeight(surface),
++		.pitch = IOSurfaceGetBytesPerRow(surface),
++		.plane = -1,
++	};
++
++	return import_iosurface_image(vr, surface, &from, usage, image, memory);
++}
++
++static bool
+ iosurface_format_fits(struct vulkan_renderer *vr, VkFormat format,
+ 		      VkImageTiling tiling, uint64_t modifier, VkImageUsageFlags usage,
+ 		      uint32_t width, uint32_t height)
+@@ -4616,6 +4877,39 @@
+ 	       iosurface_uploads(vr, format, width, height);
+ }
+ 
++static bool
++iosurface_images_sample(struct vulkan_renderer *vr, const struct iosurface_image *images,
++			unsigned int count, uint64_t modifier)
++{
++	for (unsigned int i = 0; i < count; i++)
++		if (!iosurface_samples(vr, images[i].info->vulkan_format, modifier,
++				       images[i].width, images[i].height))
++			return false;
++	return count > 0;
++}
++
++static bool
++iosurface_images_copy(struct vulkan_renderer *vr, const struct iosurface_image *images,
++		      unsigned int count)
++{
++	for (unsigned int i = 0; i < count; i++)
++		if (!iosurface_copies_linear(vr, images[i].info->vulkan_format,
++					     images[i].width, images[i].height))
++			return false;
++	return count > 0;
++}
++
++static bool
++iosurface_images_upload(struct vulkan_renderer *vr, const struct iosurface_image *images,
++			unsigned int count)
++{
++	for (unsigned int i = 0; i < count; i++)
++		if (!iosurface_uploads(vr, images[i].info->vulkan_format,
++				       images[i].width, images[i].height))
++			return false;
++	return count > 0;
++}
++
+ static uint32_t
+ iosurface_max_dimension(struct vulkan_renderer *vr, VkFormat format)
+ {
+@@ -4634,36 +4928,83 @@
+ }
+ 
+ static bool
++convert_iosurface(struct vulkan_renderer *vr, struct vulkan_buffer_state *vb,
++		  const struct weston_buffer *buffer, const void *pixels)
++{
++	const struct pie_iosurface_buffer *iosurface = buffer->iosurface;
++	const struct pie_convert_target target = {
++		.data = vb->texture.staging_map,
++		.size = (size_t)buffer->width * buffer->height * 4,
++		.stride = buffer->width * 4,
++	};
++	struct pie_convert_source source = {
++		.data = pixels,
++		.size = IOSurfaceGetAllocSize(iosurface->iosurface),
++		.format = iosurface->format,
++		.width = buffer->width,
++		.height = buffer->height,
++		.matrix = vb->converted_matrix == WESTON_COLOR_MATRIX_COEF_BT601 ? PIE_CONVERT_BT601 :
++			  vb->converted_matrix == WESTON_COLOR_MATRIX_COEF_BT2020 ? PIE_CONVERT_BT2020 :
++			  PIE_CONVERT_BT709,
++		.range = vb->converted_range == WESTON_COLOR_QUANT_RANGE_FULL ?
++			 PIE_CONVERT_FULL : PIE_CONVERT_LIMITED,
++	};
++	VkResult result = vkWaitForFences(vr->dev, 1, &vb->texture.upload_fence, VK_TRUE,
++					  VULKAN_FENCE_TIMEOUT_NS);
++
++	if (result != VK_SUCCESS) {
++		vulkan_renderer_fail(vr, "waiting for an upload", result);
++		return false;
++	}
++	for (unsigned int i = 0; i < iosurface->plane_count; i++) {
++		source.offsets[i] = iosurface->offsets[i];
++		source.strides[i] = iosurface->pitches[i];
++	}
++	return pie_convert(&source, &target, 0, 0, buffer->width, buffer->height);
++}
++
++static bool
+ upload_iosurface(struct vulkan_renderer *vr, struct vulkan_buffer_state *vb,
+ 		 struct weston_buffer *buffer)
+ {
+ 	IOSurfaceRef surface = buffer->iosurface->iosurface;
++	struct iosurface_image images[VULKAN_SHADER_TEXTURES];
++	unsigned int count = iosurface_buffer_images(buffer, images);
+ 	VkResult result = VK_ERROR_MEMORY_MAP_FAILED;
+-	const void *pixels;
++	const uint8_t *pixels;
+ 
+ 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS)
+ 		return false;
+ 	pixels = IOSurfaceGetBaseAddress(surface);
+-	if (pixels)
+-		result = update_texture_image_all(vr, &vb->texture,
++	if (pixels && vb->converted)
++		pixels = convert_iosurface(vr, vb, buffer, pixels) ?
++			 vb->texture.staging_map : NULL;
++	for (unsigned int i = 0; i < count && pixels; i++) {
++		struct vulkan_renderer_texture_image *texture = buffer_texture(vb, i);
++
++		result = update_texture_image_all(vr, texture,
+ 						  vb->iosurface_ready ?
+ 							VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
+ 							VK_IMAGE_LAYOUT_UNDEFINED,
+-						  buffer->pixel_format, buffer->width,
+-						  buffer->height, vb->pitch, pixels);
++						  images[i].info, images[i].width, images[i].height,
++						  images[i].pitch / (images[i].info->bpp / 8),
++						  pixels + images[i].offset);
++		if (result != VK_SUCCESS)
++			break;
++	}
+ 	return IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL) == KERN_SUCCESS &&
+ 	       pixels != NULL && vulkan_ok(vr, result, "uploading an IOSurface");
+ }
+ 
+ static bool
+-iosurface_copy_fits(struct vulkan_renderer *vr, IOSurfaceRef surface, VkFormat format)
++iosurface_copy_fits(struct vulkan_renderer *vr, IOSurfaceRef surface,
++		    const struct iosurface_image *from)
+ {
+ 	VkMemoryRequirements req;
+ 	VkImage image;
+ 
+-	if (create_modifier_image(vr, format, DRM_FORMAT_MOD_LINEAR,
+-				  IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+-				  IOSurfaceGetBytesPerRow(surface),
++	if (create_modifier_image(vr, from->info->vulkan_format, DRM_FORMAT_MOD_LINEAR,
++				  from->width, from->height, from->pitch, from->offset,
+ 				  VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &image) != VK_SUCCESS)
+ 		return true;
+ 
+@@ -4759,61 +5100,120 @@
+ 	return false;
+ }
+ 
++#define IOSURFACE_COPY_USAGE (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
++
++static bool
++iosurface_images_fit(struct vulkan_renderer *vr, IOSurfaceRef surface,
++		     const struct iosurface_image *images, unsigned int count)
++{
++	for (unsigned int i = 0; i < count; i++)
++		if (!iosurface_copy_fits(vr, surface, &images[i]))
++			return false;
++	return true;
++}
++
++static uint64_t
++iosurface_images_bytes(struct vulkan_renderer *vr, const struct iosurface_image *images,
++		       unsigned int count, bool staging)
++{
++	uint64_t bytes = 0;
++
++	for (unsigned int i = 0; i < count; i++) {
++		uint64_t image = image_memory_size(vr, images[i].width, images[i].height,
++						   images[i].info->vulkan_format,
++						   VK_IMAGE_TILING_OPTIMAL, IOSURFACE_COPY_USAGE);
++		uint64_t buffer = staging ?
++			buffer_memory_size(vr, (VkDeviceSize)images[i].pitch * images[i].height,
++					   VK_BUFFER_USAGE_TRANSFER_SRC_BIT) : 0;
++
++		if (image == UINT64_MAX || buffer == UINT64_MAX)
++			return UINT64_MAX;
++		bytes += image + buffer;
++	}
++	return bytes;
++}
++
++static bool
++import_iosurface_images(struct vulkan_renderer *vr, struct vulkan_buffer_state *vb,
++			IOSurfaceRef surface, const struct iosurface_image *images,
++			unsigned int count, bool sampled)
++{
++	unsigned int i;
++
++	for (i = 0; i < count; i++) {
++		struct vulkan_renderer_texture_image *texture = buffer_texture(vb, i);
++		struct vulkan_chroma_image *chroma = i ? &vb->chroma[i - 1] : NULL;
++
++		if (sampled ? !import_iosurface_image(vr, surface, &images[i],
++						      VK_IMAGE_USAGE_SAMPLED_BIT,
++						      &texture->image, &texture->memory) :
++			      !import_iosurface_image(vr, surface, &images[i],
++						      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++						      chroma ? &chroma->iosurface_image : &vb->iosurface_image,
++						      chroma ? &chroma->iosurface_memory : &vb->iosurface_memory))
++			break;
++	}
++	if (i == count)
++		return true;
++	destroy_iosurface_images(vr, vb);
++	return false;
++}
++
+ static struct vulkan_buffer_state *
+-import_iosurface_buffer(struct vulkan_renderer *vr, struct weston_buffer *buffer, bool *waits)
++import_iosurface_buffer(struct vulkan_renderer *vr, struct weston_buffer *buffer,
++			const struct weston_color_representation *color, bool *waits)
+ {
+ 	IOSurfaceRef surface = buffer->iosurface->iosurface;
+-	VkFormat format = buffer->pixel_format->vulkan_format;
+-	uint32_t width = buffer->width, height = buffer->height;
+ 	const bool linear = buffer->format_modifier == DRM_FORMAT_MOD_LINEAR;
+-	const VkImageUsageFlags copy_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++	const bool converted = iosurface_converted(buffer->pixel_format);
++	struct iosurface_image images[VULKAN_SHADER_TEXTURES];
++	unsigned int count = iosurface_buffer_images(buffer, images);
++	bool samples;
+ 	struct vulkan_buffer_state *vb;
+ 	VkResult result = VK_SUCCESS;
+-	uint64_t bytes;
+ 
+ 	*waits = false;
+-	if (format == VK_FORMAT_UNDEFINED || buffer->pixel_format->bpp != 32 ||
+-	    (!linear && !iosurface_samples(vr, format, buffer->format_modifier, width, height)))
++	samples = !converted && iosurface_images_sample(vr, images, count, buffer->format_modifier);
++	if (!count || (!linear && !samples))
+ 		return NULL;
+ 
+ 	*waits = true;
+-	if (!reserve_client_allocations(vr, 2))
++	if (!reserve_client_allocations(vr, 2 * count))
+ 		return NULL;
+ 
+ 	vb = calloc(1, sizeof(*vb));
+ 	if (!vb)
+ 		return NULL;
+ 	vb->vr = vr;
+-	if (iosurface_samples(vr, format, buffer->format_modifier, width, height) &&
+-	    import_iosurface(vr, surface, format, VK_IMAGE_USAGE_SAMPLED_BIT,
+-			     &vb->texture.image, &vb->texture.memory)) {
++	if (samples && import_iosurface_images(vr, vb, surface, images, count, true)) {
+ 		vb->iosurface_sampled = true;
+ 	} else if (!linear) {
+ 		free(vb);
+ 		return NULL;
+-	} else if (iosurface_copies_linear(vr, format, width, height) &&
+-		   iosurface_copy_fits(vr, surface, format) &&
+-		   reserve_iosurface_bytes(vr, image_memory_size(vr, width, height, format,
+-								 VK_IMAGE_TILING_OPTIMAL,
+-								 copy_usage)) &&
+-		   import_iosurface(vr, surface, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+-				    &vb->iosurface_image, &vb->iosurface_memory)) {
+-		result = try_create_image(vr, width, height, format, VK_IMAGE_TILING_OPTIMAL,
+-					  copy_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+-					  &vb->texture.image, &vb->texture.memory);
+-	} else if (iosurface_uploads(vr, format, width, height) &&
+-		   (bytes = image_memory_size(vr, width, height, format,
+-					      VK_IMAGE_TILING_OPTIMAL, copy_usage)) != UINT64_MAX &&
+-		   reserve_iosurface_bytes(vr, bytes + buffer_memory_size(vr,
+-					   (VkDeviceSize)IOSurfaceGetBytesPerRow(surface) * height,
+-					   VK_BUFFER_USAGE_TRANSFER_SRC_BIT))) {
+-		weston_log_paced(&vr->iosurface_pacer, 1, 1000,
+-				 "Vulkan: IOSurface %u, %ux%u, is uploaded from the CPU\n",
+-				 IOSurfaceGetID(surface), width, height);
++	} else if (!converted && iosurface_images_copy(vr, images, count) &&
++		   iosurface_images_fit(vr, surface, images, count) &&
++		   reserve_iosurface_bytes(vr, iosurface_images_bytes(vr, images, count, false)) &&
++		   import_iosurface_images(vr, vb, surface, images, count, false)) {
++		for (unsigned int i = 0; i < count && result == VK_SUCCESS; i++)
++			result = try_create_image(vr, images[i].width, images[i].height,
++						  images[i].info->vulkan_format, VK_IMAGE_TILING_OPTIMAL,
++						  IOSURFACE_COPY_USAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++						  &buffer_texture(vb, i)->image,
++						  &buffer_texture(vb, i)->memory);
++	} else if (iosurface_images_upload(vr, images, count) &&
++		   reserve_iosurface_bytes(vr, iosurface_images_bytes(vr, images, count, true))) {
++		if (!converted)
++			weston_log_paced(&vr->iosurface_pacer, 1, 1000,
++					 "Vulkan: IOSurface %u, %dx%d, is uploaded from the CPU\n",
++					 IOSurfaceGetID(surface), buffer->width, buffer->height);
+ 		vb->iosurface_upload = true;
+-		vb->pitch = IOSurfaceGetBytesPerRow(surface) / 4;
+-		result = try_create_texture_image(vr, &vb->texture, buffer->pixel_format,
+-						  width, height, vb->pitch);
++		vb->converted = converted;
++		vb->converted_matrix = color->matrix_coefficients;
++		vb->converted_range = color->quant_range;
++		for (unsigned int i = 0; i < count && result == VK_SUCCESS; i++)
++			result = try_create_texture_image(vr, buffer_texture(vb, i), images[i].info,
++							  images[i].width, images[i].height,
++							  images[i].pitch / (images[i].info->bpp / 8));
+ 	} else {
+ 		free(vb);
+ 		return NULL;
+@@ -4821,9 +5221,14 @@
+ 
+ 	wl_list_init(&vb->destroy_listener.link);
+ 	pixman_region32_init(&vb->texture_damage);
+-	if (result == VK_SUCCESS && !vb->texture.image_view)
+-		result = try_create_image_view(vr->dev, vb->texture.image, format,
+-					       &vb->texture.image_view);
++	for (unsigned int i = 0; i < count && result == VK_SUCCESS; i++) {
++		struct vulkan_renderer_texture_image *texture = buffer_texture(vb, i);
++
++		if (texture->image_view)
++			vkDestroyImageView(vr->dev, texture->image_view, NULL);
++		result = try_create_mapped_view(vr->dev, texture->image, images[i].info->vulkan_format,
++						&images[i].view, &texture->image_view);
++	}
+ 	if (result == VK_SUCCESS)
+ 		result = try_create_texture_sampler(vr, &vb->sampler_linear, VK_FILTER_LINEAR);
+ 	if (result == VK_SUCCESS)
+@@ -4833,7 +5238,8 @@
+ 		return NULL;
+ 	}
+ 	if (!vb->iosurface_sampled) {
+-		vb->texture_bytes = owned_texture_bytes(vr, &vb->texture);
++		for (unsigned int i = 0; i < count; i++)
++			vb->texture_bytes += owned_texture_bytes(vr, buffer_texture(vb, i));
+ 		trim_iosurface_bytes(vr, NULL, vb->texture_bytes);
+ 		if (vr->iosurface_bytes + vb->texture_bytes > vr->iosurface_byte_limit) {
+ 			vb->texture_bytes = 0;
+@@ -4841,24 +5247,60 @@
+ 			return NULL;
+ 		}
+ 	}
+-	vb->num_textures = 1;
++	vb->num_textures = count;
+ 	vb->id = ++vr->next_buffer_state_id;
+ 	vb->iosurface_buffer = buffer;
+ 	vr->iosurface_bytes += vb->texture_bytes;
+ 	wl_list_insert(&vr->iosurface_states, &vb->cache_link);
+ 	vb->live = true;
+ 
+-	buffer->renderer_private = vb;
++	if (!vb->converted)
++		buffer->renderer_private = vb;
+ 	vb->destroy_listener.notify = handle_buffer_destroy;
+ 	wl_signal_add(&buffer->destroy_signal, &vb->destroy_listener);
+ 
+ 	return vb;
+ }
+ 
++static bool
++converted_colour_matches(const struct vulkan_buffer_state *vb,
++			 const struct weston_color_representation *color)
++{
++	return vb->converted_matrix == color->matrix_coefficients &&
++	       vb->converted_range == color->quant_range;
++}
++
++static struct vulkan_buffer_state *
++find_iosurface_state(struct vulkan_renderer *vr, struct weston_buffer *buffer,
++		     const struct weston_color_representation *color)
++{
++	struct vulkan_buffer_state *vb;
++
++	if (!iosurface_converted(buffer->pixel_format))
++		return buffer->renderer_private;
++	wl_list_for_each(vb, &vr->iosurface_states, cache_link)
++		if (vb->iosurface_buffer == buffer && converted_colour_matches(vb, color))
++			return vb;
++	return NULL;
++}
++
++static bool
++iosurface_state_current(const struct vulkan_surface_state *vs, struct weston_surface *surface,
++			struct weston_buffer *buffer)
++{
++	const struct weston_color_representation color =
++		vs->buffer && vs->buffer->converted ?
++		pie_iosurface_color_representation(surface, buffer) :
++		(struct weston_color_representation) { 0 };
++
++	return !vs->buffer || !vs->buffer->converted || converted_colour_matches(vs->buffer, &color);
++}
++
+ static void
+ evict_iosurface_state(struct vulkan_buffer_state *vb)
+ {
+-	vb->iosurface_buffer->renderer_private = NULL;
++	if (vb->iosurface_buffer->renderer_private == vb)
++		vb->iosurface_buffer->renderer_private = NULL;
+ 	destroy_buffer_state(vb);
+ }
+ 
+@@ -4928,13 +5370,15 @@
+ {
+ 	struct vulkan_renderer *vr = get_renderer(surface->compositor);
+ 	struct vulkan_surface_state *vs = get_surface_state(surface);
+-	struct vulkan_buffer_state *vb = buffer->renderer_private;
++	const struct weston_color_representation color =
++		pie_iosurface_color_representation(surface, buffer);
++	struct vulkan_buffer_state *vb = find_iosurface_state(vr, buffer, &color);
+ 	bool waits = false;
+ 
+ 	if (!vb)
+-		vb = import_iosurface_buffer(vr, buffer, &waits);
++		vb = import_iosurface_buffer(vr, buffer, &color, &waits);
+ 	if (!vb && waits && evict_iosurface_states(vr))
+-		vb = import_iosurface_buffer(vr, buffer, &waits);
++		vb = import_iosurface_buffer(vr, buffer, &color, &waits);
+ 	if (!vb) {
+ 		weston_log_paced(&vr->iosurface_pacer, 1, 1000,
+ 				 "Vulkan: IOSurface %u, %dx%d %s, cannot be imported%s\n",
+@@ -4947,7 +5391,9 @@
+ 		return false;
+ 	}
+ 
+-	if (pixel_format_is_opaque(buffer->pixel_format))
++	if (iosurface_video_format(buffer->pixel_format->format))
++		vb->pipeline_variant = iosurface_video_format(buffer->pixel_format->format)->variant;
++	else if (pixel_format_is_opaque(buffer->pixel_format))
+ 		vb->pipeline_variant = PIPELINE_VARIANT_RGBX;
+ 	else
+ 		vb->pipeline_variant = PIPELINE_VARIANT_RGBA;
+@@ -4999,55 +5445,76 @@
+ 	return layout.offset == 0 && layout.rowPitch == pitch ? layout.size : 0;
+ }
+ 
++static const char *
++iosurface_path(struct vulkan_renderer *vr, const struct pixel_format_info *info)
++{
++	struct iosurface_image images[VULKAN_SHADER_TEXTURES];
++	unsigned int count = iosurface_format_images(info, 2, 2, images);
++
++	if (iosurface_converted(info))
++		return iosurface_images_upload(vr, images, count) ? "are converted by the CPU" : NULL;
++	return iosurface_images_sample(vr, images, count, DRM_FORMAT_MOD_LINEAR) ? "are sampled directly" :
++	       iosurface_images_copy(vr, images, count) ? "are copied to optimal tiling" :
++	       iosurface_images_upload(vr, images, count) ? "are uploaded from the CPU" : NULL;
++}
++
++static bool
++iosurface_client_format(uint32_t format, bool *tiled)
++{
++	*tiled = false;
++	switch (format) {
++	case DRM_FORMAT_ARGB8888:
++	case DRM_FORMAT_XRGB8888:
++	case DRM_FORMAT_ABGR8888:
++	case DRM_FORMAT_XBGR8888:
++		*tiled = true;
++		return true;
++	case DRM_FORMAT_RGB565:
++	case DRM_FORMAT_ARGB2101010:
++	case DRM_FORMAT_XRGB2101010:
++	case DRM_FORMAT_ABGR2101010:
++	case DRM_FORMAT_XBGR2101010:
++	case DRM_FORMAT_ABGR16161616F:
++	case DRM_FORMAT_XBGR16161616F:
++	case DRM_FORMAT_NV15:
++	case DRM_FORMAT_NV20:
++	case DRM_FORMAT_P030:
++		return true;
++	default:
++		return iosurface_video_format(format) != NULL;
++	}
++}
++
+ static void
+ setup_iosurface_clients(struct vulkan_renderer *vr)
+ {
+-	const struct pixel_format_info *infos[4];
+-	struct pie_iosurface_format_modifier pairs[2 * ARRAY_LENGTH(infos)];
++	struct pie_iosurface_format_modifier linear[32], pairs[ARRAY_LENGTH(linear) + 4];
+ 	const IOSurfacePIEFormat *f;
+ 	unsigned int count = 0, n = 0, i;
++	bool tiled;
+ 
+ 	for (size_t k = 0; (f = IOSurfacePIEFormatAtIndex(k)) != NULL; k++) {
+-		const struct pixel_format_info *info;
++		const struct pixel_format_info *info = pixel_format_get_info(f->drmFormat);
++		const char *path;
+ 
+-		switch (f->drmFormat) {
+-		case DRM_FORMAT_ARGB8888:
+-		case DRM_FORMAT_XRGB8888:
+-		case DRM_FORMAT_ABGR8888:
+-		case DRM_FORMAT_XBGR8888:
+-			break;
+-		default:
+-			continue;
+-		}
+-		info = pixel_format_get_info(f->drmFormat);
+-		if (f->planeCount != 0 || !info ||
+-		    info->vulkan_format == VK_FORMAT_UNDEFINED ||
+-		    (!iosurface_samples_linear(vr, info->vulkan_format, 1, 1) &&
+-		     !iosurface_uploads(vr, info->vulkan_format, 1, 1)))
++		if (!info || !iosurface_client_format(f->drmFormat, &tiled) ||
++		    !(path = iosurface_path(vr, info)))
+ 			continue;
+-		for (i = 0; i < count && infos[i] != info; i++)
++		for (i = 0; i < count && linear[i].format != f->drmFormat; i++)
+ 			;
+-		if (i == count && count < ARRAY_LENGTH(infos)) {
+-			weston_log("Vulkan: %s IOSurfaces %s\n", info->drm_format_name,
+-				   iosurface_samples_linear(vr, info->vulkan_format, 1, 1) ?
+-				   "are sampled directly" :
+-				   iosurface_copies_linear(vr, info->vulkan_format, 1, 1) ?
+-				   "are copied to optimal tiling" : "are uploaded from the CPU");
+-			infos[count++] = info;
+-		}
++		if (i < count || count == ARRAY_LENGTH(linear))
++			continue;
++		weston_log("Vulkan: %s IOSurfaces %s\n", info->drm_format_name, path);
++		linear[count++] = (struct pie_iosurface_format_modifier) {
++			f->drmFormat, DRM_FORMAT_MOD_LINEAR };
++		if (tiled && n < 4 &&
++		    vr->compositor->iosurface_buffers != WESTON_IOSURFACE_BUFFERS_LINEAR &&
++		    iosurface_samples(vr, info->vulkan_format, DRM_FORMAT_MOD_BROADCOM_UIF, 1, 1))
++			pairs[n++] = (struct pie_iosurface_format_modifier) {
++				f->drmFormat, DRM_FORMAT_MOD_BROADCOM_UIF };
+ 	}
+-
+-	if (vr->compositor->iosurface_buffers != WESTON_IOSURFACE_BUFFERS_LINEAR)
+-		for (i = 0; i < count; i++)
+-			if (iosurface_samples(vr, infos[i]->vulkan_format,
+-					      DRM_FORMAT_MOD_BROADCOM_UIF, 1, 1))
+-				pairs[n++] = (struct pie_iosurface_format_modifier) {
+-					infos[i]->format, DRM_FORMAT_MOD_BROADCOM_UIF };
+-	for (i = 0; i < count; i++)
+-		pairs[n++] = (struct pie_iosurface_format_modifier) {
+-			infos[i]->format, DRM_FORMAT_MOD_LINEAR };
+-
+-	pie_iosurface_setup(vr->compositor, pairs, n);
++	memcpy(&pairs[n], linear, count * sizeof *linear);
++	pie_iosurface_setup(vr->compositor, pairs, n + count);
+ }
+ 
+ static uint64_t
+@@ -5094,8 +5561,13 @@
+ 	struct weston_buffer *buffer = es->buffer_ref.buffer;
+ 	struct vulkan_surface_state *vs = get_surface_state(es);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (!vs || (vs->buffer_ref.buffer == buffer && iosurface_state_current(vs, es, buffer)))
++		return;
++#else
+ 	if (!vs || vs->buffer_ref.buffer == buffer)
+ 		return;
++#endif
+ 
+ #ifdef HAVE_PIE_IOSURFACE
+ 	wl_list_remove(&vs->waiting_link);
+@@ -5822,7 +6294,7 @@
+ 		return 0;
+ 
+ 	if (create_modifier_image(vr, pixel_format->vulkan_format, DRM_FORMAT_MOD_LINEAR,
+-				  width, height, stride,
++				  width, height, stride, 0,
+ 				  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+ 				  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+ 				  &image) != VK_SUCCESS)
+@@ -5860,7 +6332,7 @@
+ 	}
+ 
+ 	im = xzalloc(sizeof(*im));
+-	if (!import_iosurface(vr, surface, pixel_format->vulkan_format,
++	if (!import_iosurface(vr, surface, pixel_format,
+ 			      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+ 			      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+ 			      &im->image, &im->memory)) {
+@@ -6943,6 +7415,9 @@
+ 	ec->capabilities |= WESTON_CAP_ROTATION_ANY;
+ 	ec->capabilities |= WESTON_CAP_CAPTURE_YFLIP;
+ 	ec->capabilities |= WESTON_CAP_VIEW_CLIP_MASK;
++#ifdef HAVE_PIE_IOSURFACE
++	ec->capabilities |= WESTON_CAP_COLOR_REP;
++#endif
+ 
+ 	vr->debug_mode_binding =
+ 		weston_compositor_add_debug_binding(ec, KEY_M,
+--- a/libweston/renderer-vulkan/vulkan_fragment_shader.frag
++++ b/libweston/renderer-vulkan/vulkan_fragment_shader.frag
+@@ -1,10 +1,15 @@
+ #version 450
++/* Modified 2026-12-24: Convert YCbCr textures and clamp floating-point colours. */
+ 
+ layout(binding = 1) uniform _ubo {
+ 	uniform vec4 unicolor;
+ 	uniform float paint_node_alpha;
++	uniform vec4 yuv_to_rgb[3];
++	uniform vec2 chroma_scale;
+ } ubo;
+ layout(binding = 2) uniform sampler2D tex;
++layout(binding = 3) uniform sampler2D tex1;
++layout(binding = 4) uniform sampler2D tex2;
+ 
+ layout(location = 1) in vec2 v_texcoord;
+ 
+@@ -13,11 +18,14 @@
+ layout(constant_id = 0) const int c_variant = 0;
+ layout(constant_id = 1) const bool c_input_is_premult = false;
+ layout(constant_id = 2) const bool c_green_tint = false;
++layout(constant_id = 3) const bool c_clamp = false;
+ 
+ #define PIPELINE_VARIANT_RGBA     1
+ #define PIPELINE_VARIANT_RGBX     2
+ #define PIPELINE_VARIANT_SOLID    3
+ #define PIPELINE_VARIANT_EXTERNAL 4
++#define PIPELINE_VARIANT_Y_UV     5
++#define PIPELINE_VARIANT_Y_U_V    6
+ 
+ vec4
+ sample_input_texture()
+@@ -31,6 +39,8 @@
+ 		vec4 color;
+ 
+ 		color = texture(tex, v_texcoord);
++		if (c_clamp)
++			color = clamp(color, 0.0, 1.0);
+ 
+ 		if (c_variant == PIPELINE_VARIANT_RGBX)
+ 			color.a = 1.0;
+@@ -38,6 +48,21 @@
+ 		return color;
+ 	}
+ 
++	if (c_variant == PIPELINE_VARIANT_Y_UV ||
++	    c_variant == PIPELINE_VARIANT_Y_U_V) {
++		vec2 chroma = v_texcoord * ubo.chroma_scale;
++		vec4 yuv = vec4(texture(tex, v_texcoord).r, 0.0, 0.0, 1.0);
++
++		if (c_variant == PIPELINE_VARIANT_Y_UV)
++			yuv.yz = texture(tex1, chroma).rg;
++		else
++			yuv.yz = vec2(texture(tex1, chroma).r, texture(tex2, chroma).r);
++
++		return vec4(clamp(vec3(dot(ubo.yuv_to_rgb[0], yuv),
++				       dot(ubo.yuv_to_rgb[1], yuv),
++				       dot(ubo.yuv_to_rgb[2], yuv)), 0.0, 1.0), 1.0);
++	}
++
+ 	/* Never reached, bad variant value. */
+ 	return vec4(1.0, 0.3, 1.0, 1.0);
+ }

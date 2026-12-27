@@ -138,7 +138,10 @@ Run clients from a terminal as the login user.
   weston-simple-iosurface --size 320x240 --frames 600
   weston-simple-shm
   weston-simple-damage
+  weston-simple-iosurface --window --format NV12 --matrix bt601 --range full
 
+With --format the IOSurface client shows colour bars in a DRM format. Start
+it with an unknown option for the list of options.
 The IOSurface client prints presentation rates and zero-copy counts.
 With one fullscreen client, the pie log scope records a direct transition.
 A smaller buffer requires a primary plane with scaling support.
@@ -146,8 +149,8 @@ The destination preserves the aspect ratio and is centred on the output.
 
 IOSurface limits
 
-This section describes LINEAR buffers. Client buffer layouts describes
-tiled ones. Use an advertised DRM format and modifier pair. Weston first asks
+This section describes LINEAR RGB buffers. Client buffer layouts describes
+tiled ones and Video formats describes YCbCr ones. Use an advertised DRM format and modifier pair. Weston first asks
 IOSurfacePIEGetDRMFormat for the format. For an unknown pixel format
 with a zero result, it tries the pixel format as a DRM fourcc, then
 its byte-swapped value. The first advertised format wins. The checked
@@ -180,6 +183,39 @@ Destroying a sync object signals its pending release after earlier releases
 and display holds at or below that point on the timeline. This pending
 point uses zero buffer slots. Exceeding either queue limit raises
 WL_DISPLAY_ERROR_IMPLEMENTATION.
+
+Video formats
+
+Version 2 of pie_iosurface_v1 offers YCbCr formats: NV12, NV15, NV16,
+NV20, P010, P030, YUV420, YUYV and UYVY, all LINEAR. Version 1 clients get
+the RGB formats. Both versions get ABGR16161616F and XBGR16161616F.
+The protocol text has the rules for planes, pitches and offsets.
+create_ycbcr_buffer sets the matrix, the range and the chroma location.
+A buffer from create_buffer takes the matrix and the range from the
+IOSurface. Values set with wp_color_representation_surface_v1 replace the
+values of the buffer. Weston takes each chroma sample at its nearest
+position for every chroma location.
+
+The pixman renderer converts these formats to XRGB8888 or ARGB8888 in an
+image of its own when it first draws a commit. It converts only the
+damaged part while the size, the format and the colours stay the same.
+The images of all clients hold at most 256 MB, and those of one client half
+of that. The opaque part of a surface that does not fit is black. Weston tries
+it again every second and as soon as an image is freed. The other surfaces and the
+output go on as usual. Detaching the buffer frees the image.
+Conversion reads a cached IOSurface much faster than a
+write-combined one. Clients should set kIOSurfaceCacheMode to
+kIOSurfaceCopybackCache for buffers outside a scanout tranche.
+
+The Vulkan renderer offers the same formats where the GPU can read them. It
+imports each plane as an image and converts the samples in the shader. The
+CPU converts NV15, NV20 and P030, into one image for each matrix and range
+that a surface shows the buffer with. The log names the path of each format at
+start.
+
+With piedisplay 8 and a display driver that lists YCbCr formats, a video
+window can go to a display plane like an RGB one. The plane gets the matrix
+and range of the commit. Without them, Weston composes video.
 
 Scanout and composition
 
@@ -220,11 +256,11 @@ from undefined tiles. Other repaints load the old picture into the tiles and
 draw the damage. When a surface cannot be drawn in this repaint, Weston
 records the repaint again with the old picture. The first repaint of an
 output IOSurface that loads its picture starts from black.
-Client IOSurfaces must be ARGB8888, XRGB8888, ABGR8888 or XBGR8888, no
-larger than the size the log reports, in LINEAR or an advertised tiled
-layout. The GPU samples a tiled IOSurface directly. PanVK also samples
-LINEAR ones directly. V3DV copies each new commit of a LINEAR IOSurface
-into an optimal-tiling image before it draws. When the GPU can import a
+Client IOSurfaces must have an advertised format and layout and be no larger
+than the size the log reports. The GPU samples a tiled IOSurface directly.
+PanVK also samples LINEAR ones directly. V3DV copies each new commit of a
+LINEAR IOSurface into optimal-tiling images before it draws, one for each
+plane of a video format. When the GPU can import a
 LINEAR IOSurface neither way, Weston copies
 the commit from the CPU, and retries a failed copy every second. Weston
 releases a client buffer after the GPU completes the frames that read it,
