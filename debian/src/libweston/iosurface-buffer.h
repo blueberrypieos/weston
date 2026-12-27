@@ -83,8 +83,6 @@ weston_subsurface_discard_cache(struct weston_subsurface *sub);
 void
 pie_iosurface_hold_drop(struct pie_iosurface_hold *hold);
 
-#define PIE_IOSURFACE_RATE_REPAINTS 60
-
 struct pie_iosurface_feedback {
 	struct wl_list resources;
 	struct pie_iosurface_format_modifier *scanout_pairs;
@@ -98,8 +96,6 @@ struct pie_iosurface_feedback {
 	uint64_t backoff_until;
 	unsigned int backoffs;
 	unsigned int test_failures;
-	uint64_t commits[PIE_IOSURFACE_RATE_REPAINTS + 1];
-	unsigned int commit_head, commit_count;
 
 	char note[192];
 };

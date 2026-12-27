@@ -32,3 +32,5 @@
 0032-removed-device-grab.patch
 0033-fade-curtain.patch
 0034-popup-parent.patch
+0037-new-role.patch
+0038-client-buffer.patch

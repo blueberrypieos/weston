@@ -1,0 +1,166 @@
+Description: Finish waiting commits before a surface gets a new role
+ A client may hide a window, commit buffers and remove the last one, and
+ then create a new xdg_surface. When those commits still wait for acquire
+ points, target times or fifo barriers, drop their buffers and apply them
+ before the check for a buffer. Commits of synchronized subsurfaces go on
+ waiting for their own points, and end with their subsurface. A buffer in
+ the last commit is an error, also while that commit waits.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+---
+--- a/libweston/desktop/xdg-shell.c
++++ b/libweston/desktop/xdg-shell.c
+@@ -24,6 +24,7 @@
+  * DEALINGS IN THE SOFTWARE.
+  */
+ /* Modified 2026-12-24: Look up the parent of a popup at each use, and refuse a parent that is gone. Fit a menu to the output of the nearest view that has one. */
++/* Modified 2026-12-25: Finish waiting commits before a surface gets a new role. */
+ 
+ #include "config.h"
+ 
+@@ -2100,7 +2101,12 @@
+ 		return;
+ 	}
+ 
++#ifdef HAVE_PIE_IOSURFACE
++	if (!weston_surface_finish_commits(wsurface) ||
++	    weston_surface_has_content(wsurface)) {
++#else
+ 	if (weston_surface_has_content(wsurface)) {
++#endif
+ 		wl_resource_post_error(resource,
+ 				       XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER,
+ 				       "xdg_surface must not have a buffer at creation");
+--- a/libweston/libweston-internal.h
++++ b/libweston/libweston-internal.h
+@@ -28,6 +28,7 @@
+ /* Modified 2026-12-24: Declare PIE gamepad focus and seat hooks. */
+ /* Modified 2026-12-18: Let renderers drop their buffer when a surface detaches it. */
+ /* Modified 2026-12-19: Let the backend handle renderer device loss. */
++/* Modified 2026-12-25: Finish waiting commits before a surface gets a new role. */
+ 
+ #ifndef LIBWESTON_INTERNAL_H
+ #define LIBWESTON_INTERNAL_H
+@@ -928,6 +929,11 @@
+ void
+ weston_surface_commit(struct weston_surface *surface);
+ 
++#ifdef HAVE_PIE_IOSURFACE
++bool
++weston_surface_finish_commits(struct weston_surface *surface);
++#endif
++
+ void
+ weston_subsurface_set_synchronized(struct weston_subsurface *sub, bool sync);
+ 
+--- a/libweston/surface-state.c
++++ b/libweston/surface-state.c
+@@ -32,6 +32,7 @@
+ /* Modified 2026-12-20: Apply child layout and carry offsets and surface state across failed acquires. */
+ /* Modified 2026-12-20: Keep buffer geometry deferred until an attachment applies after a failed acquire. */
+ /* Modified 2026-12-20: Defer cancelled attachments in commit order and consume offsets once. */
++/* Modified 2026-12-27: Finish waiting commits before a surface gets a new role. */
+ 
+ #include "config.h"
+ 
+@@ -85,6 +86,9 @@
+ 
+ struct weston_transaction {
+ 	struct weston_transaction_queue *queue;
++#ifdef HAVE_PIE_IOSURFACE
++	struct weston_surface *root;
++#endif
+ 	struct weston_trace_flow flow;
+ 	struct wl_list link; /* weston_transaction_queue::transaction_list */
+ 	struct wl_list content_update_list; /* weston_content_update::link */
+@@ -1008,13 +1012,11 @@
+ 
+ 	if (surface->transaction_count) {
+ 		wl_list_for_each_safe(cu, next, &surface->transaction_updates, surface_link) {
+-			struct weston_content_update *root;
+ 			struct weston_surface *ancestor = surface;
+ 
+ 			if (!cu->synchronized)
+ 				continue;
+-			root = wl_container_of(cu->transaction->content_update_list.next, root, link);
+-			while (ancestor && ancestor != root->surface) {
++			while (ancestor && ancestor != cu->transaction->root) {
+ 				struct weston_subsurface *sub = weston_surface_to_subsurface(ancestor);
+ 
+ 				if (!sub)
+@@ -1120,6 +1122,9 @@
+ 	bool need_schedule = false;
+ 
+ 	tr = xzalloc(sizeof *tr);
++#ifdef HAVE_PIE_IOSURFACE
++	tr->root = surface;
++#endif
+ 	tr->flow = transaction_flow;
+ 	wl_list_init(&tr->content_update_list);
+ 
+@@ -1468,6 +1473,64 @@
+ 	}
+ }
+ 
++#ifdef HAVE_PIE_IOSURFACE
++/** Finish the waiting commits of a surface that gets a new role
++ *
++ * \param surface The surface
++ * \return false when the last commit left the surface with a buffer
++ *
++ * Commits wait for acquire points, target times and fifo barriers. When the
++ * last of them removes the buffer, no buffer before it can be shown. Those
++ * buffers are dropped and all the commits applied, so that the new role
++ * starts on a surface without contents. Commits of synchronized children
++ * that came with them go on waiting, each group in a queue of its own.
++ */
++bool
++weston_surface_finish_commits(struct weston_surface *surface)
++{
++	struct weston_compositor *comp = surface->compositor;
++	struct weston_transaction_queue *tq;
++	struct weston_transaction *tr;
++	struct weston_content_update *cu;
++	enum weston_surface_status status;
++
++	if (!surface->transaction_count)
++		return true;
++	if (surface->iosurface_committed_width)
++		return false;
++
++	wl_list_for_each(cu, &surface->transaction_updates, surface_link)
++		if (cu->state.buffer_ref.buffer)
++			cu->state.iosurface_acquire_failed = true;
++
++	while (surface->transaction_count) {
++		cu = wl_container_of(surface->transaction_updates.next, cu, surface_link);
++		tr = cu->transaction;
++		tq = tr->queue;
++		status = weston_surface_apply_state(surface, &cu->state, cu);
++		weston_surface_schedule_repaint(surface, status);
++		weston_content_update_fini(cu);
++
++		wl_list_remove(&tr->link);
++		if (wl_list_empty(&tq->transaction_list)) {
++			wl_list_remove(&tq->link);
++			free(tq);
++		}
++		if (wl_list_empty(&tr->content_update_list)) {
++			free(tr);
++			continue;
++		}
++		tq = xzalloc(sizeof *tq);
++		wl_list_init(&tq->transaction_list);
++		wl_list_insert(&tq->transaction_list, &tr->link);
++		wl_list_insert(comp->transaction_queue_list.prev, &tq->link);
++		tr->queue = tq;
++	}
++	pie_iosurface_check_later();
++	return true;
++}
++#endif
++
+ /** Update output nearest commit-timing target times
+  *
+  * \param compositor weston_compositor

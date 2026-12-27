@@ -1,3 +1,15 @@
+weston (16.0.1+ds2-7) blueberry-pie-os; urgency=medium
+
+  * Let a program hide its window, draw on and show the window again. Weston
+    closed the connection when the last frames were still being drawn.
+  * Keep direct scan-out for a full-screen program that draws faster than
+    the display.
+  * Keep the connection of a program whose window was hidden for a long
+    time. Weston closed it when the window was shown again after about nine
+    minutes.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 25 Dec 2026 01:45:37 +0000
+
 weston (16.0.1+ds2-6) blueberry-pie-os; urgency=medium
 
   * Place a menu in its window as soon as the menu is created. Weston

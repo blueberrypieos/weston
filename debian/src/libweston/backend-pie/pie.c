@@ -1139,7 +1139,7 @@ pie_feedback(struct pie_output *output, struct weston_paint_node *candidate)
 	const struct pie_iosurface_format_modifier *advertised;
 	uint64_t now = pie_now(), free_bytes, largest, bytes;
 	bool good, pool;
-	unsigned int n, count, old;
+	unsigned int n, count;
 
 	advertised = pie_iosurface_advertised_pairs(&count);
 
@@ -1152,22 +1152,12 @@ pie_feedback(struct pie_output *output, struct weston_paint_node *candidate)
 		bool held = pie_offer_held(fb->backoff_until, now);
 		good = plane && !held && !fb->latched && !output->backend->tiled_only &&
 			!(output->backend->capabilities & GPUD_DISPLAY_CAP_COPY);
-		fb->commits[fb->commit_head] = surface->iosurface_commit_serial;
-		fb->commit_head = (fb->commit_head + 1) % ARRAY_LENGTH(fb->commits);
-		if (fb->commit_count < ARRAY_LENGTH(fb->commits))
-			fb->commit_count++;
 		if (good && output->backend->compositor->iosurface_scanout == WESTON_IOSURFACE_SCANOUT_AUTO) {
 			bytes = IOSurfaceGetAllocSize((IOSurfaceRef)surface->buffer_ref.buffer->iosurface->iosurface);
 			pool = IOSurfacePIEGetDisplayMemory(&free_bytes, &largest);
 			if (!pie_iosurface_feedback_offered(fb) && pool &&
 			    (bytes > largest || bytes > free_bytes / 3))
 				good = false;
-			if (fb->commit_count == ARRAY_LENGTH(fb->commits)) {
-				old = fb->commit_head;
-				if (surface->iosurface_commit_serial - fb->commits[old] >
-				    PIE_IOSURFACE_RATE_REPAINTS * 5 / 4)
-					good = false;
-			}
 		}
 		n = good ? pie_scanout_pairs(plane, advertised, count, pairs) : 0;
 		if (!pie_offer_due(&fb->pending, &fb->pending_since, good,

@@ -184,7 +184,7 @@ WL_DISPLAY_ERROR_IMPLEMENTATION.
 Scanout and composition
 
 Set pie-scanout=never in the core section to compare pixman composition.
-Set pie-scanout=always to offer allocation feedback and skip pool and rate checks.
+Set pie-scanout=always to offer allocation feedback and skip the pool check.
 Both auto and always keep the hardware format and geometry checks.
 A changed atomic configuration is checked once with TEST_ONLY. Later frames
 with the same planes, geometry and buffer layouts are committed directly.

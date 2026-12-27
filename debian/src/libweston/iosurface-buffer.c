@@ -210,6 +210,7 @@ struct deferred_release {
 	struct pie_timeline *timeline;
 	uint64_t point;
 	uint64_t serial;
+	uint64_t acquire;
 	bool committed;
 	bool retired;
 };
@@ -754,7 +755,7 @@ mach_readable(int fd, uint32_t mask, void *data)
 
 	kevent(fd, NULL, 0, kev, ARRAY_LENGTH(kev), &zero);
 
-	if (gpu)
+	if (gpu || notified)
 		gpu_check(ios);
 	if (notified)
 		recheck_transactions(ios);
@@ -807,14 +808,13 @@ check_timer_handler(void *data)
 			ios->sweep++;
 		ios->force_query = swept;
 		checked = recheck_transactions(ios);
+		gpu_check(ios);
 		ios->force_query = false;
 		if (swept && checked)
 			notifies_collect(ios);
 		else if (swept && !wl_list_empty(&ios->notifies))
 			check_later(ios, &ios->sweep_due, SWEEP_MS);
 	}
-	if (polled)
-		gpu_check(ios);
 	if (polled) {
 		ios->poll_ms = ios->gated_ready != ready ? POLL_MIN_MS :
 			       MIN(ios->poll_ms * 2, POLL_MAX_MS);
@@ -1369,6 +1369,25 @@ gpu_check(struct pie_iosurface *ios)
 	}
 }
 
+static bool
+release_acquired(struct pie_iosurface *ios, struct deferred_release *dr)
+{
+	bool failed;
+
+	if (!dr->acquire)
+		return true;
+	if (!dr->timeline->owner ||
+	    timeline_reached(ios, dr->timeline, dr->acquire, &failed)) {
+		dr->acquire = 0;
+		return true;
+	}
+	if (timeline_arm(ios, dr->timeline, dr->acquire))
+		check_later(ios, &ios->sweep_due, SWEEP_MS);
+	else
+		check_later(ios, &ios->poll_due, ios->poll_ms);
+	return false;
+}
+
 static uint64_t
 release_ready_gpu(struct pie_iosurface *ios)
 {
@@ -1385,9 +1404,9 @@ release_ready_gpu(struct pie_iosurface *ios)
 		if (waits)
 			continue;
 		if (!dr->retired || point_holds(ios, id, dr->point) > 0 ||
-		    !gpu_reached(ios, dr->serial)) {
+		    !release_acquired(ios, dr) || !gpu_reached(ios, dr->serial)) {
 			if (dr->retired && !point_holds(ios, id, dr->point) &&
-			    (!wait || dr->serial < wait))
+			    !dr->acquire && (!wait || dr->serial < wait))
 				wait = dr->serial;
 			if (blocked == ios->blocked_size) {
 				unsigned int size = ios->blocked_size ?
@@ -1482,7 +1501,8 @@ done:
 }
 
 static void
-point_retire(struct pie_timeline **timeline, uint64_t *point, bool read)
+point_retire(struct pie_timeline **timeline, uint64_t *point, uint64_t acquire,
+	     bool read)
 {
 	struct pie_iosurface *ios = the_ios;
 	struct deferred_release *dr;
@@ -1495,6 +1515,7 @@ point_retire(struct pie_timeline **timeline, uint64_t *point, bool read)
 				continue;
 			dr->retired = true;
 			dr->serial = read ? gpu_submitted(ios) : 0;
+			dr->acquire = acquire;
 			point_set(timeline, point, NULL, 0);
 			release_ready(ios);
 			return;
@@ -1506,7 +1527,16 @@ point_retire(struct pie_timeline **timeline, uint64_t *point, bool read)
 static void
 point_release(struct pie_timeline **timeline, uint64_t *point)
 {
-	point_retire(timeline, point, true);
+	point_retire(timeline, point, 0, true);
+}
+
+static uint64_t
+state_acquire(const struct weston_surface_state *state)
+{
+	if (!state->acquire_timeline || !state->release_timeline ||
+	    state->acquire_timeline->id != state->release_timeline->id)
+		return 0;
+	return state->acquire_point;
 }
 
 static struct pie_iosurface_hold *
@@ -1621,7 +1651,8 @@ pie_iosurface_state_move(struct weston_surface_state *dst,
 	src->iosurface_queued = false;
 	dst->iosurface_acquire_failed = src->iosurface_acquire_failed;
 	src->iosurface_acquire_failed = false;
-	point_release(&dst->release_timeline, &dst->release_point);
+	point_retire(&dst->release_timeline, &dst->release_point,
+		     state_acquire(dst), true);
 	point_move(&dst->acquire_timeline, &dst->acquire_point,
 		   &src->acquire_timeline, &src->acquire_point);
 	point_move(&dst->release_timeline, &dst->release_point,
@@ -1644,9 +1675,11 @@ pie_iosurface_surface_apply(struct weston_surface *surface,
 WL_EXPORT void
 pie_iosurface_state_fini(struct weston_surface_state *state)
 {
+	uint64_t acquire = state_acquire(state);
+
 	unqueue_implicit(state);
 	point_set(&state->acquire_timeline, &state->acquire_point, NULL, 0);
-	point_retire(&state->release_timeline, &state->release_point,
+	point_retire(&state->release_timeline, &state->release_point, acquire,
 		     !state->iosurface_acquire_failed);
 	state->iosurface_acquire_failed = false;
 }
@@ -2199,6 +2232,7 @@ client_destroyed(struct wl_listener *listener, void *data)
 		snprintf(why, sizeof why, "pid %d went away", peer_pid(peer));
 		notifies_passed(ios, why, passed);
 		notifies_dropped(ios, why, n);
+		release_ready(ios);
 		if (n > 0)
 			check_later(ios, &ios->poll_due, POLL_MIN_MS);
 	}
@@ -2437,8 +2471,10 @@ pie_iosurface_shutdown(struct weston_compositor *compositor)
 		wl_list_remove(&h->link);
 		wl_list_init(&h->link);
 	}
-	wl_list_for_each(dr, &ios->deferred_releases, link)
+	wl_list_for_each(dr, &ios->deferred_releases, link) {
 		dr->retired = true;
+		dr->acquire = 0;
+	}
 	submitted = gpu_submitted(ios);
 	if (ios->gpu_timeline && submitted > ios->gpu_completed)
 		kr = IOSurfaceTimelineWait(ios->gpu_timeline, submitted, 0,

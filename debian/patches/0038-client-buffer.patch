@@ -1,0 +1,34 @@
+Description: Let the connection buffer of a client grow to 1 MiB
+ Weston answers all waiting frame callbacks of a window in one repaint
+ when the window is shown again. Each answer takes 24 bytes. The buffer
+ holds the answers to about 43,000 callbacks until the client reads them.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+---
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -32,6 +32,7 @@
+  * Vulkan renderer failures and crashes for pie-weston. */
+ /* Modified 2026-12-22: Read the client buffer layouts to offer. */
+ /* Modified 2026-12-23: Choose the default repaint window by the board model. */
++/* Modified 2026-12-25: Let the connection buffer of a client grow to 1 MiB. */
+ 
+ #include "config.h"
+ 
+@@ -1195,6 +1196,7 @@
+ 	return -1;
+ }
+ 
++#define CLIENT_BUFFER_SIZE (1024 * 1024)
+ #define REPAINT_WINDOW_MSEC 12
+ #define REPAINT_WINDOW_RASPBERRY_PI_MSEC 15
+ 
+@@ -5581,6 +5583,7 @@
+ 		weston_log("fatal: failed to create display\n");
+ 		goto out_display;
+ 	}
++	wl_display_set_default_max_buffer_size(display, CLIENT_BUFFER_SIZE);
+ 
+ 	loop = wl_display_get_event_loop(display);
+ 	signals[0] = wl_event_loop_add_signal(loop, SIGTERM, on_term_signal,
