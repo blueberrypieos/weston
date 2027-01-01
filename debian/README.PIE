@@ -103,8 +103,8 @@ It retries display acquisition and redraws when it succeeds.
 A service restart requires fresh authorization. When the service refuses
 the display, Weston exits with status 1 and pie-login starts a new session.
 With the Vulkan renderer, Weston also exits with status 1 when the service
-stops, since its GPU session ends with the service.
-These exits are not Vulkan failures.
+stops, since its GPU session ends with the service. That is a Vulkan
+failure. A refused display is not.
 Each output keeps its old frames until retirement is confirmed or a new
 session presents on that connector.
 The runtime directory is /var/run/user/UID.
@@ -239,9 +239,22 @@ buffers are cached.
 
 Vulkan renderer
 
-The default renderer is pixman. Set renderer=vulkan in the core section
-of weston.ini, or start pie-weston --renderer=vulkan, to compose with the
-GPU. Weston uses Vulkan when a device offers VK_PIE_iosurface, timeline
+Set renderer in the core section of weston.ini to auto, vulkan or pixman,
+or start pie-weston with --renderer. The default is auto.
+
+| Value  | Renderer                                                   |
+|--------|------------------------------------------------------------|
+| auto   | Vulkan on a Raspberry Pi 5 with a display that scans out.  |
+|        | pixman on other boards, on a display that copies frames    |
+|        | and when no display is connected at the start.             |
+| vulkan | Vulkan, on a display that scans out.                       |
+| pixman | pixman.                                                    |
+
+The names are in lower case. Weston logs any other value and uses auto.
+
+The log has a line with the choice of auto and its reason. Weston reads the
+board from hw.model.
+Weston uses Vulkan when a device offers VK_PIE_iosurface, timeline
 semaphores and DRM format modifiers, and the display scans out. A display
 that copies frames uses pixman. Otherwise Weston logs the reason and
 starts pixman. The log names the renderer in use.
@@ -280,16 +293,37 @@ logged, and the rest of it waits for the next change. Weston refuses SHM
 buffers whose stride is shorter than a row or whose size is over the
 device limit, and does not draw a surface region that needs more than
 65536 triangle fans.
-A device loss, a GPU that stops, or repaints that cannot be recorded end
-Weston with status 75 and a line that starts "Vulkan renderer failed".
-Weston appends these, crashes while Vulkan runs, a GPU that does not
-complete at exit, and starts where Weston tried the Vulkan renderer and it
-did not start, to $HOME/.local/state/pie-weston/vulkan-failures-BOOT,
-where BOOT is kern.bootsessionuuid. pie-weston uses that directory only
-when the login user owns it and each directory above it up to $HOME, and
-no other user can write to them. After two failures within a minute,
-pie-weston starts Weston with --renderer=pixman until the next boot, and
-says why on its standard error.
+A device loss, a GPU that stops, no output buffers, or repaints that cannot
+be recorded end Weston with status 75 and a line that starts "Vulkan
+renderer failed". When Vulkan gives no size for the output buffers of a
+display while another one is in use, that display stays dark, and Weston
+tries it again every 8 s.
+
+When Vulkan fails in two sessions in a row, each within a minute of its
+start or before its first picture, the next session uses pixman. The time
+between the sessions does not matter. The Weston log says why. This also
+overrides renderer=vulkan. Weston stays on pixman until a session ends
+normally, so the next login tries Vulkan again. A restart of the board does
+too.
+
+Weston writes the line "started" to
+$HOME/.local/state/pie-weston/vulkan-failures-BOOT before it starts the
+Vulkan renderer. BOOT is kern.bootsessionuuid. The minute begins when the
+renderer has started. When no display has shown a picture by its end,
+another minute begins. Weston empties the file after a minute with a
+picture, and after a normal end. When Weston exits for another reason than
+Vulkan, it removes only its own line. Any other end in that time leaves the
+line, so it counts as a failure: status 75, a crash, a kill, a display
+service that stops, and a GPU that does not complete at exit. A Vulkan
+renderer that did not start counts too, and that session goes on with
+pixman. Weston adds the reason to the file when it knows it. A failure after
+that time does not count.
+
+pie-weston uses the directory only when the login user owns it and each
+directory above it up to $HOME, and no other user can write to them. When
+the line cannot be written, for example on a full disk, auto uses pixman and
+the log says why. renderer=vulkan then still uses Vulkan, and its failures do
+not count.
 
 GPU time of Weston for each frame in ms on a Pi 500+ at 1920x1080, median of
 three runs. The client is weston-simple-vulkan. It runs at 60 frames/s in

@@ -1,3 +1,17 @@
+weston (16.0.1+ds2-9) blueberry-pie-os; urgency=medium
+
+  * Compose with the GPU by default on the Raspberry Pi 5. Set renderer in
+    weston.ini to auto, vulkan or pixman.
+  * Use pixman when Vulkan failed in two sessions in a row, each within a
+    minute of its start or before its first picture, also when the display
+    service stopped. Say why in the log. The next login after a normal end
+    tries Vulkan again.
+  * Record each start of Vulkan before it. When that fails, for example on a
+    full disk, auto uses pixman.
+  * Use auto for an unknown renderer in weston.ini.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 05:21:03 +0000
+
 weston (16.0.1+ds2-8) blueberry-pie-os; urgency=medium
 
   * Offer version 2 of pie_iosurface_v1. Clients can show windows with

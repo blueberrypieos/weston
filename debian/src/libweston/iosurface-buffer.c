@@ -206,6 +206,13 @@ weston_pie_set_gpu_exit_handler(void (*handler)(const char *reason))
 	gpu_exit_handler = handler;
 }
 
+WL_EXPORT void
+weston_pie_gpu_exit(const char *reason)
+{
+	if (gpu_exit_handler)
+		gpu_exit_handler(reason);
+}
+
 struct deferred_release {
 	struct wl_list link;
 	struct pie_timeline *timeline;
@@ -2654,8 +2661,7 @@ pie_iosurface_shutdown(struct weston_compositor *compositor)
 		weston_log("iosurface: shutdown: the GPU did not complete serial %" PRIu64
 			   " within 2 s; Weston exits before it releases client buffers\n",
 			   submitted);
-		if (gpu_exit_handler)
-			gpu_exit_handler("the GPU did not complete within 2 s at exit");
+		weston_pie_gpu_exit("the GPU did not complete within 2 s at exit");
 		_exit(EXIT_FAILURE);
 	}
 	gpu_check(ios);

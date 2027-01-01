@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <libweston/backend-pie.h>
@@ -107,7 +108,7 @@ struct pie_head {
 	struct gpud_display_plane primary;
 	IOSurfaceRef reserve[2];
 	struct pie_enable_retry enable;
-	bool scanout, disable_pending, replacing, inherited_scanout;
+	bool scanout, disable_pending, replacing, inherited_scanout, renderer_failed;
 	uint64_t disable_cookie;
 };
 struct pie_mode { struct weston_mode base; struct gpud_display_mode timing; };
@@ -898,6 +899,7 @@ pie_exit_if_service_stopped(struct pie_backend *b, bool *restored, uint64_t wait
 	bool revoked = pie_display_revoked_queued(b->queued, PIE_QUEUED_EVENTS, b->first_event,
 		b->event_count, b->session, restored);
 	if (revoked || !dead) return false;
+	if (!b->shutting_down) weston_pie_gpu_exit("the display service stopped");
 	pie_exit_for_login(b, "the display service stopped and the Vulkan renderer lost its GPU session");
 	return true;
 }
@@ -1689,7 +1691,8 @@ pie_slot_surface(struct pie_backend *b, struct pie_head *head, int width, int he
 	if (vulkan) {
 		uint64_t size = b->compositor->renderer->vulkan->iosurface_alloc_size(b->compositor,
 			DRM_FORMAT_XRGB8888, width, height, (uint32_t)stride);
-		if (!size || size > INT64_MAX) return NULL;
+		head->renderer_failed = !size || size > INT64_MAX;
+		if (head->renderer_failed) return NULL;
 		numbers[count++] = MAX((int64_t)size, stride * height);
 	}
 	for (i = 0; i < count; i++) {
@@ -1953,6 +1956,8 @@ pie_output_enable(struct weston_output *base)
 	if (ret < 0) {
 		recoverable = true;
 		renderer_failed = ret == -EIO && pie_vulkan(b);
+		if (output->head->renderer_failed)
+			failed = "the Vulkan renderer gave no size for its output buffers";
 		goto fail;
 	}
 	output->active = true;
@@ -2004,6 +2009,15 @@ fail:
 	return -1;
 }
 
+static bool
+pie_any_active(struct pie_backend *b)
+{
+	struct pie_output *output;
+	wl_list_for_each(output, &b->outputs, link)
+		if (output->active) return true;
+	return false;
+}
+
 static int
 pie_enable_retry_tick(void *data)
 {
@@ -2024,6 +2038,11 @@ pie_enable_retry_tick(void *data)
 		weston_log_scope_printf(b->log, "pie: %s retry %u: two %ux%u output buffers %s\n", head->info.name,
 			retry->tries, (unsigned)head->info.current_mode.hdisplay, (unsigned)head->info.current_mode.vdisplay,
 			retry->ready ? "reserved; enabling" : "do not fit");
+		if (head->renderer_failed && retry->tries >= PIE_VULKAN_ENABLE_TRIES && !pie_any_active(b)) {
+			pie_enable_retry_end(retry, pie_now());
+			pie_vulkan_failed(b, "the output buffers could not be created", head->base.name);
+			continue;
+		}
 		if (retry->ready) weston_head_set_device_changed(&head->base);
 	}
 	if (pie_enable_timer_arm(b) < 0) {
@@ -2431,11 +2450,36 @@ pie_destroy(struct weston_backend *backend)
 	free(b);
 }
 
-static int
-pie_init_renderer(struct pie_backend *b, enum weston_renderer_type renderer, bool *vulkan_failed)
+static enum weston_renderer_type
+pie_choose_renderer(struct pie_backend *b)
 {
+	static const char *const boards[] = { "Raspberry Pi 5" };
+	char model[128] = "";
+	size_t size = sizeof(model) - 1;
+	const char *reason = "the default of this board";
+	bool connected = false, vulkan = false;
+	if (sysctlbyname("hw.model", model, &size, NULL, 0)) model[0] = '\0';
+	for (unsigned i = 0; i < b->count; i++)
+		connected |= weston_head_is_connected(&b->heads[i]->base);
+	if (b->capabilities & GPUD_DISPLAY_CAP_COPY) reason = "the display copies frames";
+	else if (!connected) reason = "no display is connected";
+	else for (unsigned i = 0; i < sizeof(boards) / sizeof(boards[0]); i++)
+		vulkan |= !strncmp(model, boards[i], strlen(boards[i]));
+	weston_log("pie: renderer auto: %s, %s\n", vulkan ? "vulkan" : "pixman", reason);
+	return vulkan ? WESTON_RENDERER_VULKAN : WESTON_RENDERER_PIXMAN;
+}
+
+static int
+pie_init_renderer(struct pie_backend *b, struct weston_pie_backend_config *config)
+{
+	bool automatic = config->renderer == WESTON_RENDERER_AUTO;
+	enum weston_renderer_type renderer = automatic ? pie_choose_renderer(b) : config->renderer;
 	if (renderer == WESTON_RENDERER_VULKAN && (b->capabilities & GPUD_DISPLAY_CAP_COPY)) {
 		weston_log("pie: the display copies frames; using pixman\n");
+		renderer = WESTON_RENDERER_PIXMAN;
+	}
+	if (renderer == WESTON_RENDERER_VULKAN && !(config->vulkan_start && config->vulkan_start()) && automatic) {
+		weston_log("pie: renderer auto: pixman, a Vulkan failure cannot be recorded\n");
 		renderer = WESTON_RENDERER_PIXMAN;
 	}
 	if (renderer == WESTON_RENDERER_VULKAN) {
@@ -2446,7 +2490,7 @@ pie_init_renderer(struct pie_backend *b, enum weston_renderer_type renderer, boo
 		};
 		if (weston_compositor_init_renderer(b->compositor, WESTON_RENDERER_VULKAN, &options.base) == 0)
 			return 0;
-		*vulkan_failed = true;
+		config->vulkan_failed = true;
 		weston_log("pie: the Vulkan renderer did not start; using pixman\n");
 	}
 	return weston_compositor_init_renderer(b->compositor, WESTON_RENDERER_PIXMAN, NULL);
@@ -2502,7 +2546,7 @@ weston_backend_init(struct weston_compositor *compositor, struct weston_backend_
 	b->enable_timer = wl_event_loop_add_timer(loop, pie_enable_retry_tick, b);
 	if (!b->source || !b->retry || !b->enable_timer || !b->log) goto fail;
 	struct weston_pie_backend_config *pie_config = (struct weston_pie_backend_config *)config;
-	if (pie_start(b) < 0 || pie_init_renderer(b, pie_config->renderer, &pie_config->vulkan_failed) < 0) goto fail;
+	if (pie_start(b) < 0 || pie_init_renderer(b, pie_config) < 0) goto fail;
 	if (pie_vulkan(b)) compositor->renderer->handle_device_lost = pie_device_lost;
 	pie_init_buffers(b);
 	b->udev = udev_new();

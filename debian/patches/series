@@ -36,3 +36,4 @@
 0038-client-buffer.patch
 0039-video-formats.patch
 0040-vulkan-video.patch
+0041-default-renderer.patch

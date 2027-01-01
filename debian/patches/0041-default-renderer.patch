@@ -1,0 +1,364 @@
+Description: Let the PIE backend choose the renderer
+ Write a line to the record of pie-weston before the Vulkan renderer
+ starts, and add the reason of the first failure. Take the line back when
+ the session has run for a minute and shown a picture, exits normally, or
+ exits for another reason than Vulkan. Restore the default crash handlers
+ then. With auto, use pixman when the line cannot be written. Log why
+ pie-weston chose pixman after two failed sessions, and remove the record
+ after that session has ended normally. Use auto for an unknown renderer.
+ Describe the renderers of the backend in weston.ini(5).
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+---
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -33,6 +33,10 @@
+ /* Modified 2026-12-22: Read the client buffer layouts to offer. */
+ /* Modified 2026-12-23: Choose the default repaint window by the board model. */
+ /* Modified 2026-12-25: Let the connection buffer of a client grow to 1 MiB. */
++/* Modified 2026-12-27: Watch the automatic renderer choice for Vulkan failures, log why pixman
++ * was started after them, and end that choice after a normal exit. Record each Vulkan start before
++ * it, and take it back after a minute and a picture, or a normal exit. Use auto for an unknown
++ * renderer. */
+ 
+ #include "config.h"
+ 
+@@ -5019,101 +5023,144 @@
+ }
+ 
+ #define PIE_VULKAN_EXIT_FAILED 75
++#define PIE_VULKAN_TRIAL_MS 60000
+ 
+-static const char *pie_vulkan_record;
+-static char pie_vulkan_boot[40];
+-static volatile sig_atomic_t pie_vulkan_active;
++static const int pie_vulkan_crashes[] = {
++	SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS
++};
++static volatile sig_atomic_t pie_vulkan_record = -1;
++static volatile sig_atomic_t pie_vulkan_noted;
++static off_t pie_vulkan_before;
++static struct wl_event_source *pie_vulkan_timer;
+ 
+-static size_t
+-pie_vulkan_append(char *line, size_t n, size_t size, const char *text)
++static void
++pie_vulkan_note(const char *reason)
+ {
+-	while (*text && n + 1 < size)
+-		line[n++] = *text++;
+-	return n;
++	char line[256];
++	size_t n = 0;
++
++	if (pie_vulkan_record < 0 || pie_vulkan_noted)
++		return;
++	pie_vulkan_noted = 1;
++	while (*reason && n + 1 < sizeof(line))
++		line[n++] = *reason++;
++	line[n++] = '\n';
++	if (write(pie_vulkan_record, line, n) < 0)
++		return;
+ }
+ 
+ static void
+-pie_vulkan_record_failure(const char *reason)
++pie_vulkan_crash(int signal_number)
++{
++	char reason[] = "Weston stopped on signal 00";
++	size_t end = sizeof(reason) - 3;
++
++	if (signal_number >= 10)
++		reason[end++] = '0' + signal_number / 10 % 10;
++	reason[end++] = '0' + signal_number % 10;
++	reason[end] = '\0';
++	pie_vulkan_note(reason);
++	raise(signal_number);
++}
++
++static bool
++pie_vulkan_watch(void)
+ {
+-	char line[256], digits[24];
+-	unsigned long long now = (unsigned long long)time(NULL);
+-	size_t n = 0, d = sizeof(digits) - 1;
++	static const char started[] = "started\n";
++	const char *record = getenv("PIE_WESTON_VULKAN_RECORD");
++	const char *error = getenv("PIE_WESTON_RECORD_ERROR");
++	struct sigaction action = { 0 };
+ 	struct stat st;
++	ssize_t written;
+ 	int fd;
+ 
+-	digits[d] = '\0';
+-	do {
+-		digits[--d] = '0' + now % 10;
+-		now /= 10;
+-	} while (now && d);
+-	n = pie_vulkan_append(line, n, sizeof(line), pie_vulkan_boot);
+-	n = pie_vulkan_append(line, n, sizeof(line), " ");
+-	n = pie_vulkan_append(line, n, sizeof(line), digits + d);
+-	n = pie_vulkan_append(line, n, sizeof(line), " ");
+-	n = pie_vulkan_append(line, n, sizeof(line), reason);
+-	line[n++] = '\n';
+-	fd = open(pie_vulkan_record,
+-		  O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+-	if (fd < 0)
+-		return;
++	if (!record || record[0] != '/') {
++		weston_log("pie: cannot record a Vulkan failure: %s\n",
++			   error ? error : "pie-weston named no file");
++		return false;
++	}
++	fd = open(record, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
++	if (fd < 0) {
++		weston_log("pie: cannot record a Vulkan failure: %s: %s\n", record, strerror(errno));
++		return false;
++	}
+ 	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+ 	    (st.st_mode & 077) || st.st_nlink != 1) {
++		weston_log("pie: cannot record a Vulkan failure: %s is not a private file\n", record);
+ 		close(fd);
+-		return;
++		return false;
+ 	}
+-	if (write(fd, line, n) < 0)
+-		n = 0;
+-	close(fd);
++	written = write(fd, started, sizeof(started) - 1);
++	if (written != (ssize_t)sizeof(started) - 1) {
++		weston_log("pie: cannot record a Vulkan failure: %s: %s\n", record,
++			   written < 0 ? strerror(errno) : "the disk is full");
++		if (written > 0 && ftruncate(fd, st.st_size) < 0)
++			weston_log("pie: %s: %s\n", record, strerror(errno));
++		close(fd);
++		return false;
++	}
++	pie_vulkan_before = st.st_size;
++	pie_vulkan_noted = 0;
++	pie_vulkan_record = fd;
++	action.sa_handler = pie_vulkan_crash;
++	action.sa_flags = SA_RESETHAND | SA_NODEFER;
++	sigemptyset(&action.sa_mask);
++	for (unsigned i = 0; i < ARRAY_LENGTH(pie_vulkan_crashes); i++)
++		sigaction(pie_vulkan_crashes[i], &action, NULL);
++	weston_pie_set_gpu_exit_handler(pie_vulkan_note);
++	return true;
+ }
+ 
+ static void
+-pie_vulkan_crash(int signal_number)
++pie_vulkan_end_watch(off_t size)
+ {
+-	char reason[] = "Weston stopped on signal 00";
+-	size_t end = sizeof(reason) - 3;
++	int fd = pie_vulkan_record;
+ 
+-	if (pie_vulkan_active) {
+-		if (signal_number >= 10)
+-			reason[end++] = '0' + signal_number / 10 % 10;
+-		reason[end++] = '0' + signal_number % 10;
+-		reason[end] = '\0';
+-		pie_vulkan_record_failure(reason);
+-	}
+-	raise(signal_number);
++	if (fd < 0)
++		return;
++	if (!pie_vulkan_noted && ftruncate(fd, size) < 0)
++		weston_log("pie: cannot take back the Vulkan start: %s\n", strerror(errno));
++	weston_pie_set_gpu_exit_handler(NULL);
++	for (unsigned i = 0; i < ARRAY_LENGTH(pie_vulkan_crashes); i++)
++		signal(pie_vulkan_crashes[i], SIG_DFL);
++	if (pie_vulkan_timer)
++		wl_event_source_remove(pie_vulkan_timer);
++	pie_vulkan_timer = NULL;
++	pie_vulkan_record = -1;
++	close(fd);
+ }
+ 
+ static void
+-pie_vulkan_gpu_exit(const char *reason)
++pie_vulkan_start_timer(void)
+ {
+-	if (pie_vulkan_active)
+-		pie_vulkan_record_failure(reason);
++	if (pie_vulkan_timer &&
++	    wl_event_source_timer_update(pie_vulkan_timer, PIE_VULKAN_TRIAL_MS) == 0)
++		return;
++	weston_log("pie: cannot time the first minute of Vulkan: %s; "
++		   "failures of this session do not count\n", strerror(errno));
++	pie_vulkan_end_watch(pie_vulkan_before);
+ }
+ 
+-static void
+-pie_vulkan_watch(void)
++static int
++pie_vulkan_lasted(void *data)
+ {
+-	static const int crashes[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS };
+-	const char *record = getenv("PIE_WESTON_VULKAN_RECORD");
+-	const char *boot = getenv("PIE_WESTON_BOOT");
+-	struct sigaction action = { 0 };
++	struct weston_compositor *compositor = data;
++	struct weston_output *output;
++	bool shown = false;
+ 
+-	if (!record || record[0] != '/' || !boot || !boot[0] ||
+-	    strlen(boot) >= sizeof(pie_vulkan_boot) ||
+-	    strspn(boot, "0123456789ABCDEFabcdef-") != strlen(boot))
+-		return;
+-	pie_vulkan_record = record;
+-	strcpy(pie_vulkan_boot, boot);
+-	pie_vulkan_active = 1;
+-	action.sa_handler = pie_vulkan_crash;
+-	action.sa_flags = SA_RESETHAND | SA_NODEFER;
+-	sigemptyset(&action.sa_mask);
+-	for (unsigned i = 0; i < ARRAY_LENGTH(crashes); i++)
+-		sigaction(crashes[i], &action, NULL);
+-	weston_pie_set_gpu_exit_handler(pie_vulkan_gpu_exit);
++	if (compositor->exit_code != EXIT_SUCCESS)
++		return 1;
++	wl_list_for_each(output, &compositor->output_list, link)
++		shown |= output->frame_time.tv_sec || output->frame_time.tv_nsec;
++	if (shown)
++		pie_vulkan_end_watch(0);
++	else
++		pie_vulkan_start_timer();
++	return 1;
+ }
+ 
+ static void
+-pie_vulkan_record_exit(const char *log)
++pie_vulkan_note_exit(const char *log)
+ {
+ 	const char *marker = "Vulkan renderer failed: ";
+ 	char line[512], reason[200] = "the Vulkan renderer failed";
+@@ -5129,7 +5176,24 @@
+ 	}
+ 	if (file)
+ 		fclose(file);
+-	pie_vulkan_record_failure(reason);
++	pie_vulkan_note(reason);
++}
++
++static char *pie_fallback;
++
++static void
++pie_read_fallback(void)
++{
++	const char *fallback = getenv("PIE_WESTON_FALLBACK");
++	const char *reason = getenv("PIE_WESTON_FALLBACK_REASON");
++
++	if (fallback && fallback[0] == '/') {
++		pie_fallback = strdup(fallback);
++		weston_log("pie: using pixman until the next login: %s\n",
++			   reason ? reason : "the Vulkan renderer failed");
++	}
++	unsetenv("PIE_WESTON_FALLBACK");
++	unsetenv("PIE_WESTON_FALLBACK_REASON");
+ }
+ 
+ static int
+@@ -5140,21 +5204,32 @@
+ 		.base.struct_version = WESTON_PIE_BACKEND_CONFIG_VERSION,
+ 		.base.struct_size = sizeof(config),
+ 		.renderer = renderer,
++		.vulkan_start = pie_vulkan_watch,
+ 	};
++	bool loaded;
++
+ 	if (renderer != WESTON_RENDERER_AUTO && renderer != WESTON_RENDERER_PIXMAN &&
+ 	    renderer != WESTON_RENDERER_VULKAN) {
+-		weston_log("pie: select the pixman or vulkan renderer\n");
+-		return -1;
++		weston_log("pie: select auto, vulkan or pixman as the renderer; using auto\n");
++		config.renderer = WESTON_RENDERER_AUTO;
++	}
++	pie_read_fallback();
++	loaded = wet_compositor_load_backend(compositor, WESTON_BACKEND_PIE,
++		&config.base, simple_heads_changed, pie_backend_output_configure);
++	unsetenv("PIE_WESTON_VULKAN_RECORD");
++	unsetenv("PIE_WESTON_RECORD_ERROR");
++	if (config.vulkan_failed) {
++		pie_vulkan_note("the Vulkan renderer did not start");
++		pie_vulkan_end_watch(0);
++	}
++	if (!loaded)
++		return -1;
++	if (pie_vulkan_record >= 0) {
++		pie_vulkan_timer = wl_event_loop_add_timer(
++			wl_display_get_event_loop(compositor->wl_display),
++			pie_vulkan_lasted, compositor);
++		pie_vulkan_start_timer();
+ 	}
+-	if (renderer == WESTON_RENDERER_VULKAN)
+-		pie_vulkan_watch();
+-	if (!wet_compositor_load_backend(compositor, WESTON_BACKEND_PIE,
+-		&config.base, simple_heads_changed, pie_backend_output_configure))
+-		return -1;
+-	if (pie_vulkan_active && config.vulkan_failed)
+-		pie_vulkan_record_failure("the Vulkan renderer did not start");
+-	pie_vulkan_active = pie_vulkan_active &&
+-		weston_compositor_get_renderer_type(compositor) == WESTON_RENDERER_VULKAN;
+ 	return 0;
+ }
+ 
+@@ -5173,7 +5248,9 @@
+ 
+ 	if (!get_renderer_from_string(renderer_name, &renderer)) {
+ 		weston_log("Error: unknown renderer \"%s\"\n", renderer_name);
+-		return -1;
++		if (backend != WESTON_BACKEND_PIE)
++			return -1;
++		renderer = WESTON_RENDERER_AUTO;
+ 	}
+ 
+ 	switch (backend) {
+@@ -5837,12 +5914,12 @@
+ 	ret = wet.compositor->exit_code;
+ 
+ out:
+-	if (pie_vulkan_active && wet.compositor &&
+-	    wet.compositor->exit_code == PIE_VULKAN_EXIT_FAILED) {
+-		pie_vulkan_record_exit(log);
+-		pie_vulkan_active = 0;
++	if (pie_vulkan_record >= 0 && wet.compositor->exit_code == PIE_VULKAN_EXIT_FAILED) {
++		pie_vulkan_note_exit(log);
+ 		ret = PIE_VULKAN_EXIT_FAILED;
+ 	}
++	if (ret != EXIT_SUCCESS)
++		pie_vulkan_end_watch(pie_vulkan_before);
+ 	wet_compositor_destroy_backend_callbacks(&wet);
+ 
+ 	/* free(NULL) is valid, and it won't be NULL if it's used */
+@@ -5857,6 +5934,10 @@
+ 	if (wet.output_created_listener.notify)
+ 		wl_list_remove(&wet.output_created_listener.link);
+ 	weston_compositor_destroy(wet.compositor);
++	pie_vulkan_end_watch(0);
++	if (ret == EXIT_SUCCESS && pie_fallback)
++		unlink(pie_fallback);
++	free(pie_fallback);
+ 	wet_compositor_destroy_layout(&wet);
+ 	weston_log_scope_destroy(protocol_scope);
+ 	protocol_scope = NULL;
+--- a/man/weston.ini.man
++++ b/man/weston.ini.man
+@@ -1,6 +1,7 @@
+ .\" shorthand for double quote that works everywhere.
+ .ds q \N'34'
+ .\" Modified 2026-12-23: Describe the default repaint window of PIE.
++.\" Modified 2026-12-25: Describe the renderers of the PIE backend.
+ .TH weston.ini 5 "2026-01-30" "Weston @version@"
+ .\"---------------------------------------------------------------------
+ .SH NAME
+@@ -208,6 +209,8 @@
+ .fi
+ .RE
+ Not all backends support all renderers.
++The PIE backend takes auto, pixman and vulkan. With auto it chooses by the
++board and the display.
+ .TP 7
+ .BI "use-pixman=" true
+ Deprecated in favour of the

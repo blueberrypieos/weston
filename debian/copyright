@@ -1116,6 +1116,7 @@ Copyright: 2008-2011 Kristian Høgsberg
 License: MIT
 
 Files: debian/patches/0030-repaint-window.patch
+ debian/patches/0041-default-renderer.patch
 Copyright: 2010-2011 Intel Corporation
  2008-2011 Kristian Høgsberg
  2012-2018, 2022-2025 Collabora, Ltd.
